@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -209,7 +210,7 @@ class PocketService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var webSocket: WebSocket? = null
     private var audioRecord: AudioRecord? = null
-    private var audioTrack: AudioTrack? = null
+    @Volatile private var audioTrack: AudioTrack? = null
 
     // Аппаратные эффекты Android DSP
     private var hwAgc: AutomaticGainControl? = null
@@ -606,6 +607,7 @@ class PocketService : Service() {
     override fun onCreate() {
         super.onCreate()
         currentInstance = this
+        getSystemService(AudioManager::class.java)?.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
         createNotificationChannels()
         logEvent("SERVICE_CREATE")
         try {
@@ -1455,8 +1457,31 @@ class PocketService : Service() {
 
     // Experimental split route for Gemini Live: Bluetooth mic + independent media sink.
     @Volatile private var splitBluetoothMedia = false
+    @Volatile private var directSoundcoreCapture = false
+    @Volatile private var soundcoreCaptureOnly = false
     @Volatile private var expectedBluetoothInputId: Int? = null
     @Volatile private var expectedBluetoothOutputId: Int? = null
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            if (addedDevices.any { it.isSink }) updateSoundcoreOutput()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            if (removedDevices.any { it.isSink }) updateSoundcoreOutput()
+        }
+    }
+
+    private fun updateSoundcoreOutput() {
+        if (!isRunning || !directSoundcoreCapture || forceSpeakerOutput) return
+        val track = audioTrack ?: return
+        val manager = getSystemService(AudioManager::class.java) ?: return
+        val output = mediaBluetoothOutput(manager) ?: phoneSpeaker(manager) ?: return
+        expectedBluetoothOutputId = output.id
+        if (track.preferredDevice?.id == output.id) return
+        val accepted = track.setPreferredDevice(output)
+        logEvent("SOUNDCORE_OUTPUT_PREFERRED", "device=${describeAudioDevice(output)} accepted=$accepted")
+    }
 
     private fun isBluetoothInput(device: AudioDeviceInfo): Boolean =
         device.isSource && (device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
@@ -1480,15 +1505,21 @@ class PocketService : Service() {
     private fun describeAudioDevice(device: AudioDeviceInfo?): String =
         device?.let { "${it.productName}(type=${it.type},id=${it.id})" } ?: "NONE"
 
+    private fun phoneSpeaker(manager: AudioManager): AudioDeviceInfo? =
+        manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+
     private fun liveOutputUsage(): Int =
-        if (selectedMicSource == MicSource.BLUETOOTH && !splitBluetoothMedia)
+        if (selectedMicSource == MicSource.BLUETOOTH && !splitBluetoothMedia && !forceSpeakerOutput)
             AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA
 
-    private fun setupAudioRouting() {
+    private fun setupAudioRouting(tryDirectSoundcore: Boolean = true) {
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
 
             splitBluetoothMedia = false
+            directSoundcoreCapture = false
+            soundcoreCaptureOnly = false
             expectedBluetoothInputId = null
             expectedBluetoothOutputId = null
             if (selectedMicSource == MicSource.BLUETOOTH) {
@@ -1501,7 +1532,7 @@ class PocketService : Service() {
                 }
                 val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
                 val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                val soundcoreInput = inputs.firstOrNull { isBluetoothInput(it) && isSoundcoreWork(it) }
+                val soundcoreInput = inputs.firstOrNull { it.isSource && isSoundcoreDictationInput(it.productName, it.type) }
                 val mediaOutput = mediaBluetoothOutput(audioManager)
                 expectedBluetoothInputId = soundcoreInput?.id
                 logEvent("BT_ROUTE_INVENTORY", "inputs=${inputs.joinToString { describeAudioDevice(it) }}; outputs=${outputs.joinToString { describeAudioDevice(it) }}")
@@ -1514,6 +1545,17 @@ class PocketService : Service() {
                         it.type == AudioDeviceInfo.TYPE_HEARING_AID
                     }
                     val soundcoreSink = bluetoothSinks.firstOrNull { isSoundcoreWork(it) }
+                    soundcoreCaptureOnly = selectedEngine == TranslationEngine.LIVE_WEBSOCKET &&
+                        (!tryDirectSoundcore || soundcoreInput != null || soundcoreSink != null)
+                    if (tryDirectSoundcore && soundcoreCaptureOnly) {
+                        // Selecting the SCO sink as a communication device can suspend A2DP.
+                        // Request the Soundcore input only and keep media playback independent.
+                        audioManager.mode = AudioManager.MODE_NORMAL
+                        directSoundcoreCapture = true
+                        splitBluetoothMedia = true
+                        logEvent("AUDIO_ROUTING_SETUP", "SOUNDCORE_DICTATION direct input=${describeAudioDevice(soundcoreInput)} mode=${audioManager.mode}")
+                        return
+                    }
                     val mediaName = mediaOutput?.productName?.toString()
                     val distinctInput = inputs.any {
                         isBluetoothInput(it) && !it.productName.toString().equals(mediaName, ignoreCase = true)
@@ -1528,7 +1570,9 @@ class PocketService : Service() {
                         mediaOutput != null && (soundcoreInput != null || soundcoreSink != null ||
                             distinctInput || distinctSink || bluetoothSinks.isEmpty())
                     expectedBluetoothOutputId = if (splitBluetoothMedia) mediaOutput?.id else null
-                    val btDevice = soundcoreSink ?: if (soundcoreInput == null) bluetoothSinks.firstOrNull() else null
+                    val btDevice = soundcoreSink ?: if (!soundcoreCaptureOnly && soundcoreInput == null) {
+                        bluetoothSinks.firstOrNull()
+                    } else null
                     logEvent("BT_COMMUNICATION_DEVICES", devices.joinToString { describeAudioDevice(it) })
                     if (btDevice != null) {
                         val accepted = audioManager.setCommunicationDevice(btDevice)
@@ -1902,8 +1946,8 @@ class PocketService : Service() {
             }
 
             val preferredOutput = when {
-                forceSpeakerOutput -> audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                    ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                forceSpeakerOutput -> audioManager?.let { phoneSpeaker(it) }
+                directSoundcoreCapture -> audioManager?.let { mediaBluetoothOutput(it) ?: phoneSpeaker(it) }
                 selectedMicSource != MicSource.BLUETOOTH || splitBluetoothMedia ->
                     audioManager?.let { mediaBluetoothOutput(it) }
                 else -> null
@@ -1911,9 +1955,13 @@ class PocketService : Service() {
 
             if (preferredOutput != null) {
                 val accepted = track.setPreferredDevice(preferredOutput)
-                val event = if (forceSpeakerOutput) "SPEAKER_FALLBACK_PREFERRED" else "A2DP_PREFERRED_OUTPUT_SET"
+                val event = when {
+                    forceSpeakerOutput -> "SPEAKER_FALLBACK_PREFERRED"
+                    directSoundcoreCapture -> "SOUNDCORE_OUTPUT_PREFERRED"
+                    else -> "A2DP_PREFERRED_OUTPUT_SET"
+                }
                 logEvent(event, "device=${describeAudioDevice(preferredOutput)} accepted=$accepted")
-                if (splitBluetoothMedia && !forceSpeakerOutput && accepted) {
+                if (splitBluetoothMedia && !forceSpeakerOutput) {
                     expectedBluetoothOutputId = preferredOutput.id
                 }
             } else if (forceSpeakerOutput) {
@@ -2026,6 +2074,7 @@ class PocketService : Service() {
                     }
 
                     val written = writePcmChunk(track, chunk)
+                    if (Thread.currentThread().isInterrupted || audioTrack !== track) break
                     if (written < 0) {
                         requestAudioOutputRecovery(track, "AudioTrack.write returned $written")
                         break
@@ -2124,8 +2173,7 @@ class PocketService : Service() {
 
             forceSpeakerOutput = true
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            val speaker = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            val speaker = audioManager?.let { phoneSpeaker(it) }
             logEvent(
                 "AUDIO_OUTPUT_FALLBACK_REQUEST",
                 "reason=$reason speaker=${describeAudioDevice(speaker)}"
@@ -2138,7 +2186,7 @@ class PocketService : Service() {
                 logEvent("AUDIO_OUTPUT_RECOVERY_FAILED", "reason=$reason")
                 notifyStatusChanged("🔴 Не удалось перезапустить аудиовывод. Проверьте громкость и перезапустите перевод.")
             } else {
-                notifyStatusChanged("🔊 Сбой Bluetooth-вывода. Перезапустил звук с резервным маршрутом через динамик телефона.")
+                notifyStatusChanged("🔊 Сбой Bluetooth-вывода. Запрошен резервный маршрут через динамик телефона.")
             }
         }
     }
@@ -2757,7 +2805,12 @@ class PocketService : Service() {
     }
 
     private fun createAudioRecord(sampleRate: Int, bufferSize: Int): Pair<AudioRecord?, String> {
-        val sources = if (selectedMicSource == MicSource.SMARTPHONE) {
+        val sources = if (directSoundcoreCapture) {
+            listOf(
+                Pair(MediaRecorder.AudioSource.VOICE_RECOGNITION, "VOICE_RECOGNITION (Soundcore Work)"),
+                Pair(MediaRecorder.AudioSource.MIC, "MIC (Soundcore Work)")
+            )
+        } else if (selectedMicSource == MicSource.SMARTPHONE) {
             listOf(
                 Pair(MediaRecorder.AudioSource.CAMCORDER, "CAMCORDER (Направленный микрофон / Audio Zoom)"),
                 Pair(MediaRecorder.AudioSource.VOICE_RECOGNITION, "VOICE_RECOGNITION (Распознавание речи)"),
@@ -2795,8 +2848,9 @@ class PocketService : Service() {
                             }
                             if (selectedMicSource == MicSource.BLUETOOTH) {
                                 val bluetoothInputs = inputDevices?.filter { isBluetoothInput(it) }.orEmpty()
-                                val btMic = bluetoothInputs.firstOrNull { isSoundcoreWork(it) }
-                                    ?: bluetoothInputs.firstOrNull()
+                                val soundcoreMic = bluetoothInputs.firstOrNull { isSoundcoreDictationInput(it.productName, it.type) }
+                                val btMic = if (soundcoreCaptureOnly) soundcoreMic
+                                    else soundcoreMic ?: bluetoothInputs.firstOrNull()
                                 expectedBluetoothInputId = btMic?.id
                                 if (btMic != null) {
                                     val ok = record.setPreferredDevice(btMic)
@@ -2880,6 +2934,11 @@ class PocketService : Service() {
                             if (routeDescription != lastInputRoute) {
                                 lastInputRoute = routeDescription
                                 logEvent("BT_INPUT_ACTUAL", "device=$routeDescription")
+                            }
+                            if (soundcoreCaptureOnly &&
+                                !isSoundcoreDictationRoute(expectedBluetoothInputId, route?.id)) {
+                                micPeakAmplitude = 0
+                                continue
                             }
                             if (splitBluetoothMedia && (route == null || !isBluetoothInput(route) ||
                                     (expectedBluetoothInputId != null && route.id != expectedBluetoothInputId))) {
@@ -2998,7 +3057,14 @@ class PocketService : Service() {
                     val communication = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
                         manager?.communicationDevice else null
                     logEvent("BT_ROUTE_SNAPSHOT", "input=${describeAudioDevice(record.routedDevice)}; output=${describeAudioDevice(audioTrack?.routedDevice)}; communication=${describeAudioDevice(communication)}; mode=${manager?.mode}; splitMedia=$splitBluetoothMedia")
-                    if (splitBluetoothMedia && record.routedDevice?.let { isBluetoothInput(it) } != true) {
+                    if (soundcoreCaptureOnly &&
+                        !isSoundcoreDictationRoute(expectedBluetoothInputId, record.routedDevice?.id)) {
+                        if (directSoundcoreCapture) {
+                            recoverSoundcoreInput()
+                        } else {
+                            notifyStatusChanged("Вход Soundcore Work недоступен. Проверь Dictation Mode и подключение.")
+                        }
+                    } else if (splitBluetoothMedia && record.routedDevice?.let { isBluetoothInput(it) } != true) {
                         notifyStatusChanged("Bluetooth: фактический вход не подтверждён. Проверь лог BT_ROUTE_SNAPSHOT")
                     }
                 }
@@ -3007,6 +3073,17 @@ class PocketService : Service() {
         // Поток 1: Неблокирующий захват PCM звука с микрофона в audioSendQueue
         startRecordThread()
         return true
+    }
+
+    private fun recoverSoundcoreInput() {
+        logEvent("SOUNDCORE_DIRECT_INPUT_UNAVAILABLE", "expectedId=$expectedBluetoothInputId")
+        stopAndroidCapture()
+        stopLiveOutput()
+        forceSpeakerOutput = true
+        setupAudioRouting(tryDirectSoundcore = false)
+        initAudioOutput()
+        notifyStatusChanged("Android не подтвердил отдельный вход Soundcore. Пробую режим гарнитуры с динамиком телефона.")
+        startRecording()
     }
 
     private fun startAudioSender() {
@@ -4134,6 +4211,7 @@ class PocketService : Service() {
     override fun onDestroy() {
         logD3200("service_on_destroy engine=$selectedEngine mic=$selectedMicSource state=$connectionState running=$isRunning")
         isRunning = false
+        getSystemService(AudioManager::class.java)?.unregisterAudioDeviceCallback(audioDeviceCallback)
         stopD3200("service_destroy")
         isServiceActive = false
         isSetupComplete = false

@@ -11,8 +11,8 @@ android {
         applicationId = "com.aleksandr.pockethud"
         minSdk = 26
         targetSdk = 34
-        versionCode = 76
-        versionName = "1.0.72-audio-playback-fix"
+        versionCode = 77
+        versionName = "1.0.73"
     }
 
     signingConfigs {
