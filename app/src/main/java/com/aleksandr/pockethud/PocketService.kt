@@ -25,6 +25,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -2001,9 +2002,7 @@ class PocketService : Service() {
             var lastOutputRoute: String? = null
             var routeMismatchSince = 0L
             var lastHealthLogAt = 0L
-            var lastPlaybackHead = audioTrack?.playbackHeadPosition ?: 0
-            var lastHeadProgressAt = System.currentTimeMillis()
-            var bytesAtLastHeadProgress = audioPlaybackBytesWritten.get()
+            val stallWatchdog = PlaybackStallWatchdog()
 
             while (isRunning && !Thread.currentThread().isInterrupted) {
                 try {
@@ -2091,12 +2090,7 @@ class PocketService : Service() {
                     }
 
                     val playbackHead = track.playbackHeadPosition
-                    if (playbackHead != lastPlaybackHead) {
-                        lastPlaybackHead = playbackHead
-                        lastHeadProgressAt = now
-                        bytesAtLastHeadProgress = audioPlaybackBytesWritten.get()
-                    } else if (audioPlaybackBytesWritten.get() - bytesAtLastHeadProgress >= 24_000L &&
-                        now - lastHeadProgressAt >= 3000L) {
+                    if (stallWatchdog.onWrite(SystemClock.elapsedRealtime(), playbackHead, written)) {
                         requestAudioOutputRecovery(
                             track,
                             "playback_head_stalled head=$playbackHead bytesWritten=${audioPlaybackBytesWritten.get()}"
