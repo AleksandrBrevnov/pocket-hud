@@ -8,3 +8,15 @@ internal fun isSoundcoreDictationInput(name: CharSequence, type: Int): Boolean =
 
 internal fun isSoundcoreDictationRoute(expectedId: Int?, actualId: Int?): Boolean =
     expectedId != null && actualId == expectedId
+
+internal class SoundcoreCaptureProbe {
+    // The capture thread writes this counter and the main thread reads it.
+    @Volatile var verifiedSamples: Long = 0
+        private set
+
+    fun observeRead(samples: Int, expectedId: Int?, actualId: Int?): Boolean {
+        if (samples <= 0 || !isSoundcoreDictationRoute(expectedId, actualId)) return false
+        verifiedSamples += samples
+        return true
+    }
+}

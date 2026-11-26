@@ -210,7 +210,7 @@ class PocketService : Service() {
     @Volatile private var isRunning = false
     private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var webSocket: WebSocket? = null
-    private var audioRecord: AudioRecord? = null
+    @Volatile private var audioRecord: AudioRecord? = null
     @Volatile private var audioTrack: AudioTrack? = null
 
     // Аппаратные эффекты Android DSP
@@ -749,7 +749,7 @@ class PocketService : Service() {
         audioOutputRecoveryPending = false
         connectionState = "STARTING"
 
-        logEvent("SERVICE_START", "(engine=$selectedEngine, mic=$selectedMicSource, isAudioMuted=$isAudioMuted)")
+        logEvent("SERVICE_START", "(version=${installedAppVersion()}, engine=$selectedEngine, mic=$selectedMicSource, isAudioMuted=$isAudioMuted)")
 
         val notification = buildNotification("Карманный суфлёр активен (экран можно выключить)")
         try {
@@ -933,16 +933,17 @@ class PocketService : Service() {
         }
     }
 
+    private fun installedAppVersion(): String = runCatching {
+        packageManager.getPackageInfo(packageName, 0).versionName
+    }.getOrNull() ?: "unknown"
+
     private fun startD3200() {
         if (d3200Input != null || d3200Attempt == d3200Epoch) return
         val epoch = d3200Epoch
         d3200Attempt = epoch
         d3200PcmSent.set(0)
         d3200PcmDropped.set(0)
-        val installedVersion = runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull() ?: "unknown"
-        logD3200("--- START PocketHUD $installedVersion ---")
+        logD3200("--- START PocketHUD ${installedAppVersion()} ---")
         activeAudioSource = "Soundcore Work BLE"
         d3200Input = D3200BleInput(applicationContext, { status ->
             if (d3200Epoch == epoch && isRunning) {
@@ -2907,7 +2908,7 @@ class PocketService : Service() {
         logEvent("PCM_ARCHIVE_STOP", "finalized=$finalized, bytes=${archive.bytesWritten}, file=${archive.currentFile?.absolutePath}, error=${archive.failure}")
     }
 
-    private fun startRecordThread() {
+    private fun startRecordThread(soundcoreProbe: SoundcoreCaptureProbe?) {
         val capture = audioRecord ?: return
         val mic = selectedMicSource
         recordThread = Thread {
@@ -2918,7 +2919,7 @@ class PocketService : Service() {
             while (isRunning && audioRecord === capture && !Thread.currentThread().isInterrupted) {
                 try {
                     val read = capture.read(shortBuffer, 0, shortBuffer.size)
-                    if (Thread.currentThread().isInterrupted) break
+                    if (audioRecord !== capture || Thread.currentThread().isInterrupted) break
                     lastAudioReadResult = read
 
                     if (read > 0) {
@@ -2929,8 +2930,8 @@ class PocketService : Service() {
                                 lastInputRoute = routeDescription
                                 logEvent("BT_INPUT_ACTUAL", "device=$routeDescription")
                             }
-                            if (soundcoreCaptureOnly &&
-                                !isSoundcoreDictationRoute(expectedBluetoothInputId, route?.id)) {
+                            if (soundcoreProbe != null &&
+                                !soundcoreProbe.observeRead(read, expectedBluetoothInputId, route?.id)) {
                                 micPeakAmplitude = 0
                                 continue
                             }
@@ -3044,39 +3045,44 @@ class PocketService : Service() {
             return false
         }
 
+        val soundcoreProbe = if (soundcoreCaptureOnly) SoundcoreCaptureProbe() else null
         if (selectedMicSource == MicSource.BLUETOOTH) {
             mainHandler.postDelayed({
-                if (isRunning && audioRecord === record && selectedMicSource == MicSource.BLUETOOTH) {
+                if (isRunning && audioRecord === record && selectedMicSource == MicSource.BLUETOOTH &&
+                    selectedEngine == TranslationEngine.LIVE_WEBSOCKET) {
                     val manager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                     val communication = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
                         manager?.communicationDevice else null
-                    logEvent("BT_ROUTE_SNAPSHOT", "input=${describeAudioDevice(record.routedDevice)}; output=${describeAudioDevice(audioTrack?.routedDevice)}; communication=${describeAudioDevice(communication)}; mode=${manager?.mode}; splitMedia=$splitBluetoothMedia")
-                    if (soundcoreCaptureOnly &&
-                        !isSoundcoreDictationRoute(expectedBluetoothInputId, record.routedDevice?.id)) {
+                    val input = record.routedDevice
+                    val verifiedSamples = soundcoreProbe?.verifiedSamples
+                    logEvent("BT_ROUTE_SNAPSHOT", "input=${describeAudioDevice(input)}; output=${describeAudioDevice(audioTrack?.routedDevice)}; communication=${describeAudioDevice(communication)}; mode=${manager?.mode}; splitMedia=$splitBluetoothMedia; soundcoreSamples=$verifiedSamples")
+                    if (verifiedSamples != null && (verifiedSamples == 0L ||
+                            !isSoundcoreDictationRoute(expectedBluetoothInputId, input?.id))) {
                         if (directSoundcoreCapture) {
-                            recoverSoundcoreInput()
+                            recoverSoundcoreInput(input, verifiedSamples)
                         } else {
-                            notifyStatusChanged("Вход Soundcore Work недоступен. Проверь Dictation Mode и подключение.")
+                            logEvent("SOUNDCORE_SCO_INPUT_UNAVAILABLE", "input=${describeAudioDevice(input)} samples=$verifiedSamples")
+                            notifyStatusChanged("Soundcore Work не передал аудио. Проверь Dictation Mode и подключение.")
                         }
-                    } else if (splitBluetoothMedia && record.routedDevice?.let { isBluetoothInput(it) } != true) {
+                    } else if (splitBluetoothMedia && input?.let { isBluetoothInput(it) } != true) {
                         notifyStatusChanged("Bluetooth: фактический вход не подтверждён. Проверь лог BT_ROUTE_SNAPSHOT")
                     }
                 }
-            }, 2000L)
+            }, if (soundcoreProbe != null) 2500L else 2000L)
         }
         // Поток 1: Неблокирующий захват PCM звука с микрофона в audioSendQueue
-        startRecordThread()
+        startRecordThread(soundcoreProbe)
         return true
     }
 
-    private fun recoverSoundcoreInput() {
-        logEvent("SOUNDCORE_DIRECT_INPUT_UNAVAILABLE", "expectedId=$expectedBluetoothInputId")
+    private fun recoverSoundcoreInput(input: AudioDeviceInfo?, verifiedSamples: Long) {
+        logEvent("SOUNDCORE_DIRECT_INPUT_UNAVAILABLE", "input=${describeAudioDevice(input)} expectedId=$expectedBluetoothInputId samples=$verifiedSamples")
         stopAndroidCapture()
         stopLiveOutput()
         forceSpeakerOutput = true
         setupAudioRouting(tryDirectSoundcore = false)
         initAudioOutput()
-        notifyStatusChanged("Android не подтвердил отдельный вход Soundcore. Пробую режим гарнитуры с динамиком телефона.")
+        notifyStatusChanged("Отдельный вход Soundcore не передаёт звук. Пробую режим гарнитуры с динамиком телефона.")
         startRecording()
     }
 
