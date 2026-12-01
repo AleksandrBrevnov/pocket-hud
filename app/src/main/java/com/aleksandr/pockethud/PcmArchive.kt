@@ -3,8 +3,8 @@ package com.aleksandr.pockethud
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -21,8 +21,13 @@ class PcmArchive(
     private val beforeWrite: () -> Unit = {},
     private val onFailure: (String) -> Unit = {},
     private val startedAtMillis: Long = System.currentTimeMillis(),
-    zoneId: ZoneId = ZoneId.systemDefault()
+    private val zoneId: ZoneId = ZoneId.systemDefault(),
+    private val singleRecording: Boolean = false
 ) {
+    private companion object {
+        val publicationLock = Any()
+    }
+
     private val partTimestamp = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss", Locale.US)
         .withZone(zoneId)
     private val queue = LinkedBlockingQueue<ByteArray>(capacity)
@@ -77,8 +82,9 @@ class PcmArchive(
     private fun writeLoop() {
         var output: RandomAccessFile? = null
         var part: File? = null
-        var size = 0
+        var size = 0L
         var index = 0
+        val dataLimit = if (singleRecording) WavAudioClip.MAX_PCM_BYTES else maxDataBytes.toLong()
         fun finalizePart() {
             val out = output ?: return
             writeHeader(out, size)
@@ -87,12 +93,27 @@ class PcmArchive(
             output = null
             val source = part!!
             val suffix = if (failure == null) ".wav" else ".wav.incomplete"
-            val target = File(directory, source.name.removeSuffix(".wav.part") + suffix)
-            if (!source.renameTo(target)) throw IOException("Cannot finalize ${source.name}")
-            currentFile = target
+            if (singleRecording && failure == null) synchronized(publicationLock) {
+                val name = RecordingConversationExport.recordingName(startedAtMillis, size, zoneId)
+                var sequence = 1
+                while (true) {
+                    val target = File(directory, if (sequence == 1) name else "${name.removeSuffix(".wav")} ($sequence).wav")
+                    try {
+                        Files.move(source.toPath(), target.toPath())
+                        currentFile = target
+                        break
+                    } catch (_: FileAlreadyExistsException) {
+                        sequence++
+                    }
+                }
+            } else {
+                val target = File(directory, source.name.removeSuffix(".wav.part") + suffix)
+                Files.move(source.toPath(), target.toPath())
+                currentFile = target
+            }
         }
         try {
-            while (accepting || queue.isNotEmpty()) {
+            recording@ while (accepting || queue.isNotEmpty()) {
                 val pcm = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
                 beforeWrite()
                 var offset = 0
@@ -106,10 +127,14 @@ class PcmArchive(
                         if (!part!!.createNewFile()) throw IOException("Recording already exists")
                         currentFile = part
                         output = RandomAccessFile(part, "rw")
-                        size = 0
+                        size = 0L
                         writeHeader(output!!, 0)
                     }
-                    val amount = minOf(pcm.size - offset, maxDataBytes - size)
+                    if (singleRecording && size == dataLimit) {
+                        markIncomplete("Достигнут максимальный размер WAV")
+                        break@recording
+                    }
+                    val amount = minOf((pcm.size - offset).toLong(), dataLimit - size).toInt()
                     output!!.seek(44L + size)
                     output!!.write(pcm, offset, amount)
                     size += amount
@@ -117,7 +142,7 @@ class PcmArchive(
                     offset += amount
                     // Keep a recoverable header even if the process is killed.
                     writeHeader(output!!, size)
-                    if (size == maxDataBytes) finalizePart()
+                    if (!singleRecording && size == dataLimit) finalizePart()
                 }
             }
             finalizePart()
@@ -135,14 +160,8 @@ class PcmArchive(
         }
     }
 
-    private fun writeHeader(out: RandomAccessFile, size: Int) {
-        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-        header.put("RIFF".toByteArray(Charsets.US_ASCII)).putInt(36 + size)
-        header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII)).putInt(16)
-        header.putShort(1).putShort(1).putInt(16000).putInt(32000)
-        header.putShort(2).putShort(16)
-        header.put("data".toByteArray(Charsets.US_ASCII)).putInt(size)
+    private fun writeHeader(out: RandomAccessFile, size: Long) {
         out.seek(0)
-        out.write(header.array())
+        out.write(WavAudioClip.pcmHeader(size))
     }
 }

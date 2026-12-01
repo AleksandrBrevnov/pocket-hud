@@ -506,15 +506,6 @@ class PocketService : Service() {
             currentInstance?.clearActiveDialogueTurn()
         }
 
-        fun generateSessionAiSummary(context: Context, onResult: (Boolean, String) -> Unit) {
-            val inst = currentInstance
-            if (inst != null && isServiceActive) {
-                inst.generateSessionAiSummary(onResult)
-            } else {
-                onResult(false, "Сервис PocketHUD не запущен. Запустите сервис для формирования конспекта.")
-            }
-        }
-
         fun restoreDialogueTurns(turns: List<DialogueTurn>) {
             synchronized(sessionDialogueTurns) {
                 sessionDialogueTurns.clear()
@@ -2888,7 +2879,7 @@ class PocketService : Service() {
             archiveSegment++
             val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val id = "${timestamp}_${archiveSegment}_${java.util.UUID.randomUUID().toString().take(8)}"
-            liveArchive = PcmArchive(AudioRecordingManager.getRecordsDir(this), id, onFailure = { reason ->
+            liveArchive = PcmArchive(AudioRecordingManager.getRecordsDir(this), id, singleRecording = true, onFailure = { reason ->
                 mainHandler.post {
                     logEvent("PCM_ARCHIVE_ERROR", reason)
                     notifyStatusChanged("⚠️ Запись аудио неполная: $reason")
@@ -4072,140 +4063,6 @@ class PocketService : Service() {
             text = text.substring("**Перевод:**".length).trim()
         }
         return text.trim()
-    }
-
-    /**
-     * Сформировать двуязычный структурированный AI-конспект встречи через Gemini 3.8 Flash (€0.00)
-     */
-    fun generateSessionAiSummary(onResult: (Boolean, String) -> Unit) {
-        if (activeApiKey.isBlank()) {
-            onResult(false, "API-ключ не задан в настройках")
-            return
-        }
-
-        val turnsSnapshot = synchronized(sessionDialogueTurns) {
-            sessionDialogueTurns.filter { it.italianText.isNotBlank() || it.russianText.isNotBlank() }
-        }
-
-        if (turnsSnapshot.isEmpty()) {
-            onResult(false, "История текущей сессии пуста. Нечего конспектировать.")
-            return
-        }
-
-        val dateStr = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date())
-        val dialogueText = turnsSnapshot.joinToString("\n") { turn ->
-            val timeStr = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(turn.timestamp))
-            val cleanRu = turn.russianText.replace(Regex("^\\[(⚡|✨)\\]\\s*"), "")
-            "[$timeStr] IT: ${turn.italianText}\nRU: $cleanRu"
-        }
-
-        val promptText = """
-        Ты — личный исполнительный ассистент и аналитик встреч в Италии (AI-Секретарь).
-        Проанализируй стенограмму разговора и составь структурированный двуязычный протокол встречи строго по схеме:
-
-        # 📋 Конспект встречи: $dateStr
-
-        ## 📌 1. Краткая суть встречи (Executive Summary)
-        - [Кратко в 2-4 предложениях: тема беседы, участники, контекст, общее настроение]
-
-        ## ⚡ 2. Ключевые договорённости, решения и действия (Action Items)
-        - [ ] [Конкретные действия, сроки, требуемые документы (SPID, CAF, Permesso и т.д.)]
-        - [ ] [Финансовые обязательства: суммы в евро (€), условия оплаты]
-
-        ## 💬 3. Двуязычная ключевая стенограмма (IT ➔ RU)
-        [Хронологический список самых важных фраз диалога с точным русским переводом]
-
-        Стенограмма диалога:
-        $dialogueText
-        """.trimIndent()
-
-        logEvent("AI_SUMMARY_REQUEST", "turns=${turnsSnapshot.size}")
-
-        val candidateModels = listOf("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-flash-latest")
-
-        fun executeSummaryCall(modelIndex: Int) {
-            if (modelIndex >= candidateModels.size) {
-                logEvent("AI_SUMMARY_ALL_MODELS_FAILED")
-                mainHandler.post {
-                    onResult(false, "Ошибка: Все модели Gemini отклонили запрос конспекта.")
-                }
-                return
-            }
-
-            val model = candidateModels[modelIndex]
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$activeApiKey"
-
-            val jsonPayload = JSONObject().apply {
-                put("contents", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("parts", JSONArray().apply {
-                            put(JSONObject().apply {
-                                put("text", promptText)
-                            })
-                        })
-                    })
-                })
-                put("generationConfig", JSONObject().apply {
-                    put("temperature", 0.2)
-                    put("maxOutputTokens", 2048)
-                    if (model == "gemini-3.5-flash-lite" || model == "gemini-3.8-flash" || model.startsWith("gemini-3") || model.contains("thinking")) {
-                        put("thinkingConfig", JSONObject().apply {
-                            put("thinkingLevel", "low")
-                            put("includeThoughts", false)
-                        })
-                    }
-                })
-            }
-
-            val mediaType = "application/json; charset=utf-8".toMediaType()
-            val body = jsonPayload.toString().toRequestBody(mediaType)
-            val req = Request.Builder().url(url).post(body).build()
-
-            restHttpClient.newCall(req).enqueue(object : okhttp3.Callback {
-                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
-                    Log.e(tag, "AI Summary network error with model $model: ${e.message}")
-                    executeSummaryCall(modelIndex + 1)
-                }
-
-                override fun onResponse(call: okhttp3.Call, response: Response) {
-                    response.use { resp ->
-                        val respCode = resp.code
-                        val respString = resp.body?.string() ?: ""
-                        if (respCode == 200) {
-                            try {
-                                val root = JSONObject(respString)
-                                val candidates = root.optJSONArray("candidates")
-                                val firstCand = candidates?.optJSONObject(0)
-                                val parts = firstCand?.optJSONObject("content")?.optJSONArray("parts")
-                                val sb = StringBuilder()
-                                if (parts != null) {
-                                    for (i in 0 until parts.length()) {
-                                        val p = parts.getJSONObject(i)
-                                        if (p.optBoolean("thought", false)) continue
-                                        val t = p.optString("text")
-                                        if (t.isNotBlank()) sb.append(t)
-                                    }
-                                }
-                                val resultSummary = sb.toString().trim()
-                                if (resultSummary.isNotBlank()) {
-                                    logEvent("AI_SUMMARY_SUCCESS", "model=$model, len=${resultSummary.length}")
-                                    DialogueHistoryManager.saveSessionSummary(this@PocketService, resultSummary)
-                                    mainHandler.post {
-                                        onResult(true, resultSummary)
-                                    }
-                                    return
-                                }
-                            } catch (e: Exception) {
-                                Log.e(tag, "Error parsing AI Summary response: ${e.message}")
-                            }
-                        }
-                        executeSummaryCall(modelIndex + 1)
-                    }
-                }
-            })
-        }
-
-        executeSummaryCall(0)
     }
 
     override fun onDestroy() {

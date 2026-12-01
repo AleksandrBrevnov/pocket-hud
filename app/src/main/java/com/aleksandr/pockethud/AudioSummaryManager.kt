@@ -110,14 +110,20 @@ class AudioSummaryManager(
                 if (currentRequestId.get() != reqId) return@execute
 
                 onProgress("Подготовка аудио...")
-                val sliceDest = File.createTempFile("pockethud_slice_${reqId}_", ".wav")
-                tempSlice = sliceDest
-                wavAudioClip.extractClip(wavFile, startSeconds, endSeconds, sliceDest)
+                val info = wavAudioClip.parseHeader(wavFile)
+                val bounds = wavAudioClip.calculateFrameBounds(info, startSeconds, endSeconds)
+                val audioFile = if (bounds.startFrame == 0L && bounds.endFrame == info.totalFrames) {
+                    wavFile
+                } else {
+                    val slice = File.createTempFile("pockethud_slice_${reqId}_", ".wav")
+                    tempSlice = slice
+                    wavAudioClip.extractClip(wavFile, startSeconds, endSeconds, slice)
+                }
 
                 if (currentRequestId.get() != reqId) return@execute
 
                 val apiResult = api.generateSummary(
-                    audioFile = sliceDest,
+                    audioFile = audioFile,
                     apiKey = apiKey,
                     onProgress = onProgress,
                     isCancelled = { currentRequestId.get() != reqId },

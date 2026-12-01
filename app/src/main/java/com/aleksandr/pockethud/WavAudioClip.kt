@@ -28,6 +28,19 @@ data class FrameBounds(
 )
 
 object WavAudioClip {
+    const val MAX_PCM_BYTES = 0xFFFF_FFFFL - 37L
+
+    fun pcmHeader(dataSize: Long): ByteArray {
+        require(dataSize in 0..MAX_PCM_BYTES && dataSize % 2 == 0L)
+        return ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII)).putInt((36L + dataSize).toInt())
+            put("WAVEfmt ".toByteArray(Charsets.US_ASCII)).putInt(16)
+            putShort(1).putShort(1).putInt(16000).putInt(32000)
+            putShort(2).putShort(16)
+            put("data".toByteArray(Charsets.US_ASCII)).putInt(dataSize.toInt())
+        }.array()
+    }
+
     /**
      * Parses and validates a PCM WAV file header.
      * Enforces PCM16 mono 16kHz project standard, handles RIFF chunk padding,
@@ -197,24 +210,8 @@ object WavAudioClip {
             destParent.mkdirs()
         }
 
-        // Build 44-byte standard RIFF header
-        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-        header.put("RIFF".toByteArray(Charsets.US_ASCII))
-        header.putInt((36L + slicePcmBytes).toInt())
-        header.put("WAVE".toByteArray(Charsets.US_ASCII))
-        header.put("fmt ".toByteArray(Charsets.US_ASCII))
-        header.putInt(16)
-        header.putShort(1.toShort()) // PCM
-        header.putShort(1.toShort()) // mono
-        header.putInt(16000)
-        header.putInt(32000)
-        header.putShort(2.toShort()) // block align
-        header.putShort(16.toShort()) // bits per sample
-        header.put("data".toByteArray(Charsets.US_ASCII))
-        header.putInt(slicePcmBytes.toInt())
-
         FileOutputStream(destinationFile).use { fos ->
-            fos.write(header.array())
+            fos.write(pcmHeader(slicePcmBytes))
             RandomAccessFile(sourceFile, "r").use { raf ->
                 val sourceOffset = info.dataOffset + (startFrame * 2L)
                 raf.seek(sourceOffset)

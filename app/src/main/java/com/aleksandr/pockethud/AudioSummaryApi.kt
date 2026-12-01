@@ -34,13 +34,17 @@ class AudioSummaryApi(
     client: OkHttpClient = defaultOkHttpClient(),
     private val baseUrl: String = "https://generativelanguage.googleapis.com",
     private val uploadBaseUrl: String = "https://generativelanguage.googleapis.com",
-    private val maxPollAttempts: Int = 30,
+    private val maxPollAttempts: Int = 120,
     private val pollIntervalMs: Long = 1000L
 ) {
     // Enforce redirects disabled even if injected client had them enabled
     private val client: OkHttpClient = client.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
+        .build()
+    private val longAudioClient = this.client.newBuilder()
+        .readTimeout(3, TimeUnit.MINUTES)
+        .writeTimeout(3, TimeUnit.MINUTES)
         .build()
 
     companion object {
@@ -133,6 +137,51 @@ class AudioSummaryApi(
         }
     }
 
+    fun requestTextSummary(
+        dialogue: String,
+        apiKey: String,
+        onResult: (AudioSummaryResult) -> Unit
+    ): okhttp3.Call? {
+        val key = apiKey.trim()
+        if (key.isEmpty() || dialogue.isBlank()) {
+            val message = if (key.isEmpty()) "Укажи API-ключ Gemini в настройках" else "В диалоге нет распознанных реплик"
+            onResult(AudioSummaryResult.Error(message))
+            return null
+        }
+        val prompt = """
+            Составь конспект разговора на русском по расшифровке ниже.
+            Укажи тему, важные факты, договорённости, сроки и неясности.
+            Сохраняй имена, суммы, даты и отрицания. Не добавляй сведений от себя.
+
+            Расшифровка:
+            $dialogue
+        """.trimIndent()
+        val body = JSONObject().put("contents", JSONArray().put(
+            JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+        ))
+        val request = Request.Builder()
+            .url("$baseUrl/v1beta/models/$MODEL_NAME:generateContent")
+            .header("x-goog-api-key", key)
+            .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        val call = client.newCall(request)
+        call.enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: IOException) {
+                if (!call.isCanceled()) onResult(AudioSummaryResult.Error("Сетевая ошибка при получении конспекта", e))
+            }
+
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                val result = try {
+                    response.use { readSummaryResponse(it) }
+                } catch (e: IOException) {
+                    AudioSummaryResult.Error("Сетевая ошибка при получении конспекта", e)
+                }
+                if (!call.isCanceled()) onResult(result)
+            }
+        })
+        return call
+    }
+
     private fun executePipeline(
         audioFile: File,
         cleanKey: String,
@@ -191,7 +240,8 @@ class AudioSummaryApi(
         var uploadedFileName: String? = null
         var fileUri: String
         var fileState: String
-        val uploadCall = client.newCall(uploadReq)
+        val requestClient = if (audioFile.length() >= 32_000L * 600L) longAudioClient else client
+        val uploadCall = requestClient.newCall(uploadReq)
         onCallCreated(uploadCall)
         uploadCall.execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -298,60 +348,60 @@ class AudioSummaryApi(
             .post(genBody.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        val summaryText: String
-        val genCall = client.newCall(genReq)
+        val genCall = requestClient.newCall(genReq)
         onCallCreated(genCall)
-        genCall.execute().use { resp ->
-            if (!resp.isSuccessful) {
-                return Pair(handleHttpError(resp, "генерации конспекта"), uploadedFileName)
-            }
-            val body = resp.body?.string() ?: ""
-            val json = try { JSONObject(body) } catch (e: Exception) {
-                return Pair(AudioSummaryResult.Error("Не удалось разобрать ответ Gemini: невалидный JSON"), uploadedFileName)
-            }
+        return Pair(genCall.execute().use { readSummaryResponse(it) }, uploadedFileName)
+    }
 
-            val candidates = json.optJSONArray("candidates")
-            if (candidates == null || candidates.length() == 0) {
-                val blockReason = json.optJSONObject("promptFeedback")?.optString("blockReason")
-                return Pair(AudioSummaryResult.Error("Запрос заблокирован политиками Gemini (${blockReason ?: "пустой ответ"})"), uploadedFileName)
-            }
-
-            val candidate = candidates.getJSONObject(0)
-            val finishReason = candidate.optString("finishReason", "")
-            if (finishReason != "STOP") {
-                val msg = when (finishReason) {
-                    "MAX_TOKENS" -> "Ответ Gemini превысил лимит токенов (MAX_TOKENS). Выберите меньший интервал записи."
-                    "SAFETY", "RECITATION" -> "Ответ заблокирован фильтрами Gemini ($finishReason)"
-                    "BLOCKLIST", "PROHIBITED_CONTENT" -> "Ответ заблокирован политиками Gemini ($finishReason)"
-                    "" -> "Gemini вернул ответ без указания finishReason"
-                    else -> "Генерация конспекта завершилась со статусом: $finishReason"
-                }
-                return Pair(AudioSummaryResult.Error(msg), uploadedFileName)
-            }
-
-            val content = candidate.optJSONObject("content")
-            val parts = content?.optJSONArray("parts")
-            if (parts == null || parts.length() == 0) {
-                return Pair(AudioSummaryResult.Error("Gemini вернул пустой результат без текста"), uploadedFileName)
-            }
-
-            val sb = java.lang.StringBuilder()
-            for (i in 0 until parts.length()) {
-                val part = parts.getJSONObject(i)
-                // Discard thoughts if model returns reasoning traces
-                if (part.optBoolean("thought", false)) continue
-                val text = part.optString("text", "")
-                if (text.isNotEmpty()) sb.append(text)
-            }
-
-            val extracted = sb.toString().trim()
-            if (extracted.isEmpty()) {
-                return Pair(AudioSummaryResult.Error("Gemini вернул пустой текст конспекта"), uploadedFileName)
-            }
-            summaryText = extracted
+    private fun readSummaryResponse(resp: okhttp3.Response): AudioSummaryResult {
+        if (!resp.isSuccessful) {
+            return handleHttpError(resp, "генерации конспекта")
+        }
+        val body = resp.body?.string() ?: ""
+        val json = try { JSONObject(body) } catch (e: Exception) {
+            return AudioSummaryResult.Error("Не удалось разобрать ответ Gemini: невалидный JSON")
         }
 
-        return Pair(AudioSummaryResult.Success(summaryText), uploadedFileName)
+        val candidates = json.optJSONArray("candidates")
+        if (candidates == null || candidates.length() == 0) {
+            val blockReason = json.optJSONObject("promptFeedback")?.optString("blockReason")
+            return AudioSummaryResult.Error("Запрос заблокирован политиками Gemini (${blockReason ?: "пустой ответ"})")
+        }
+
+        val candidate = candidates.optJSONObject(0)
+            ?: return AudioSummaryResult.Error("Gemini вернул результат в неизвестном формате")
+        val finishReason = candidate.optString("finishReason", "")
+        if (finishReason != "STOP") {
+            val msg = when (finishReason) {
+                "MAX_TOKENS" -> "Ответ Gemini превысил лимит токенов (MAX_TOKENS). Выберите меньший интервал записи."
+                "SAFETY", "RECITATION" -> "Ответ заблокирован фильтрами Gemini ($finishReason)"
+                "BLOCKLIST", "PROHIBITED_CONTENT" -> "Ответ заблокирован политиками Gemini ($finishReason)"
+                "" -> "Gemini вернул ответ без указания finishReason"
+                else -> "Генерация конспекта завершилась со статусом: $finishReason"
+            }
+            return AudioSummaryResult.Error(msg)
+        }
+
+        val content = candidate.optJSONObject("content")
+        val parts = content?.optJSONArray("parts")
+        if (parts == null || parts.length() == 0) {
+            return AudioSummaryResult.Error("Gemini вернул пустой результат без текста")
+        }
+
+        val sb = java.lang.StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            // Discard thoughts if model returns reasoning traces
+            if (part.optBoolean("thought", false)) continue
+            val text = part.optString("text", "")
+            if (text.isNotEmpty()) sb.append(text)
+        }
+
+        val extracted = sb.toString().trim()
+        if (extracted.isEmpty()) {
+            return AudioSummaryResult.Error("Gemini вернул пустой текст конспекта")
+        }
+        return AudioSummaryResult.Success(extracted)
     }
 
     private fun performDeleteCleanup(fileName: String, cleanKey: String): String? {

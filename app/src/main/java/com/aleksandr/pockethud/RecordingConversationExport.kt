@@ -5,8 +5,15 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.io.RandomAccessFile
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -50,6 +57,112 @@ object RecordingConversationExport {
     private val TIMESTAMP_HYPHEN_REGEX = Regex(
         """^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})"""
     )
+    private val rangeName = Regex("""^\d{4}-\d{2}-\d{2} \d{2}-\d{2} – \d{2}-\d{2}(?: \(\+\d+ д\))?(?: \(\d+\))?\.wav$""")
+    private val dateAndTime = DateTimeFormatter.ofPattern("yyyy-MM-dd HH-mm", Locale.US)
+    private val timeOnly = DateTimeFormatter.ofPattern("HH-mm", Locale.US)
+    private val storedTime = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US)
+
+    fun recordingName(startedAtMillis: Long, pcmBytes: Long, zone: ZoneId): String {
+        val start = Instant.ofEpochMilli(startedAtMillis).atZone(zone)
+        val end = Instant.ofEpochMilli(startedAtMillis + pcmBytes / 32L).atZone(zone)
+        val days = ChronoUnit.DAYS.between(start.toLocalDate(), end.toLocalDate())
+        val daySuffix = if (days > 0) " (+$days д)" else ""
+        return "${dateAndTime.format(start)} – ${timeOnly.format(end)}$daySuffix.wav"
+    }
+
+    fun displayName(file: File, zone: ZoneId = ZoneId.systemDefault()): String {
+        if (rangeName.matches(file.name) || !file.extension.equals("wav", ignoreCase = true)) return file.name
+        val parsed = parseFileInfo(file)
+        return runCatching {
+            val info = WavAudioClip.parseHeader(file)
+            val start = parsed.datePrefix?.let {
+                LocalDateTime.parse(it, DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss", Locale.US))
+                    .atZone(zone).toInstant().toEpochMilli()
+            } ?: (file.lastModified() - info.dataSize / 32L)
+            recordingName(start, info.dataSize, zone)
+        }.getOrDefault(file.name)
+    }
+
+    fun preparedWavDirectory(outputDir: File, conversation: Conversation): File =
+        File(outputDir, UUID.nameUUIDFromBytes(conversation.key.toByteArray(Charsets.UTF_8)).toString())
+
+    fun prepareWav(
+        conversation: Conversation,
+        outputDir: File,
+        zone: ZoneId = ZoneId.systemDefault()
+    ): File {
+        val files = conversation.files
+        require(files.isNotEmpty() && files.all { it.extension.equals("wav", ignoreCase = true) }) {
+            "Склейка доступна для WAV-записей Live"
+        }
+        val parsed = files.map(::parseFileInfo)
+        val legacySession = parsed.first().sessionId
+        if (legacySession != null) {
+            require(parsed.all { it.sessionId == legacySession } &&
+                parsed.map { it.index } == (1..files.size).toList()) {
+                "В разговоре есть пропущенные части"
+            }
+            val unfinished = files.first().parentFile?.listFiles()?.any { candidate ->
+                val completeName = candidate.name.removeSuffix(".incomplete").removeSuffix(".part")
+                completeName != candidate.name && parseFileInfo(File(completeName)).sessionId == legacySession
+            } == true
+            require(!unfinished) { "В разговоре есть незавершённая часть" }
+        } else {
+            require(files.size == 1) { "Записи относятся к разным разговорам" }
+            if (rangeName.matches(files.single().name)) {
+                WavAudioClip.parseHeader(files.single())
+                return files.single()
+            }
+        }
+        val info = files.map(WavAudioClip::parseHeader)
+        val totalBytes = info.sumOf { it.dataSize }
+        require(totalBytes <= WavAudioClip.MAX_PCM_BYTES) { "Разговор превышает максимальный размер WAV" }
+        val start = if (legacySession != null) {
+            LocalDateTime.parse(extractDateTime(legacySession, parsed), storedTime)
+                .atZone(zone).toInstant().toEpochMilli()
+        } else {
+            files.single().lastModified() - totalBytes / 32L
+        }
+        val fingerprint = files.joinToString("|") { "${it.absolutePath}:${it.length()}:${it.lastModified()}" }
+        val directory = File(
+            preparedWavDirectory(outputDir, conversation),
+            UUID.nameUUIDFromBytes(fingerprint.toByteArray(Charsets.UTF_8)).toString()
+        )
+        check(directory.isDirectory || directory.mkdirs()) { "Не удалось создать папку для аудио" }
+        val target = File(directory, recordingName(start, totalBytes, zone))
+        if (target.isFile && target.length() == totalBytes + 44L) return target
+
+        val temporary = File.createTempFile("conversation-", ".part", directory)
+        try {
+            FileOutputStream(temporary).use { output ->
+                output.write(WavAudioClip.pcmHeader(totalBytes))
+                val buffer = ByteArray(64 * 1024)
+                for ((file, wav) in files.zip(info)) {
+                    RandomAccessFile(file, "r").use { input ->
+                        input.seek(wav.dataOffset)
+                        var remaining = wav.dataSize
+                        while (remaining > 0L) {
+                            if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
+                            val count = minOf(remaining, buffer.size.toLong()).toInt()
+                            input.readFully(buffer, 0, count)
+                            output.write(buffer, 0, count)
+                            remaining -= count
+                        }
+                    }
+                }
+                output.fd.sync()
+            }
+            if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
+            try {
+                Files.move(temporary.toPath(), target.toPath())
+            } catch (e: FileAlreadyExistsException) {
+                if (!target.isFile || target.length() != totalBytes + 44L) throw e
+            }
+            return target
+        } finally {
+            temporary.delete()
+        }
+    }
 
     private data class ParsedFile(
         val file: File,
@@ -147,6 +260,7 @@ object RecordingConversationExport {
     }
 
     private fun formatUnknownLabel(file: File): String {
+        if (rangeName.matches(file.name)) return file.nameWithoutExtension
         val dateStr = if (file.lastModified() > 0L) {
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(file.lastModified()))
         } else {

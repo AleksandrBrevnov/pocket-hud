@@ -66,6 +66,9 @@ private object Palette {
 class MainActivity : AppCompatActivity() {
     private var recordingPlayer: MediaPlayer? = null
     private var audioSummaryProgressDialog: AlertDialog? = null
+    private val textSummaryApi by lazy { AudioSummaryApi() }
+    private var textSummaryCall: okhttp3.Call? = null
+    private var textSummaryRequestId = 0L
     private var activeAudioSummaryReqId: Long = 0L
     private var conversationExportProgressDialog: AlertDialog? = null
     private var activeConversationExportReqId: Long = 0L
@@ -885,12 +888,13 @@ class MainActivity : AppCompatActivity() {
         }
         val files = AudioRecordingManager.getAllAudioRecords(this).filter(File::isFile)
         val audioNames = files.map { it.name }.toSet()
-        val retainedSummaries = AudioRecordingManager.getRecordsDir(this).listFiles()
-            ?.filter { it.isFile && it.name.endsWith(".summary.md") }
-            ?.mapNotNull { AudioSummaryManager.getInstance().loadSummary(it) }
-            ?.filter { it.sourceFileName !in audioNames }
-            ?.sortedByDescending { it.summaryFile.lastModified() }
-            ?: emptyList()
+        val retainedSummaries = (AudioRecordingManager.getRecordsDir(this).listFiles().orEmpty().asSequence() +
+            preparedConversationDir().walkTopDown())
+            .filter { it.isFile && it.name.endsWith(".summary.md") }
+            .mapNotNull { AudioSummaryManager.getInstance().loadSummary(it) }
+            .filter { it.sourceFileName !in audioNames }
+            .sortedByDescending { it.summaryFile.lastModified() }
+            .toList()
         val unfinished = AudioRecordingManager.getRecordsDir(this).listFiles()?.count {
             it.name.endsWith(".part") || it.name.endsWith(".incomplete")
         } ?: 0
@@ -921,7 +925,7 @@ class MainActivity : AppCompatActivity() {
                     return@setItems
                 }
                 val file = files[recordingIndex - retainedSummaries.size]
-                AlertDialog.Builder(this).setTitle(file.name)
+                AlertDialog.Builder(this).setTitle(RecordingConversationExport.displayName(file))
                     .setItems(arrayOf("Прослушать", "Суть по аудио", "Сохранённые конспекты", "Поделиться аудио")) { _, action ->
                         when (action) {
                             0 -> {
@@ -929,7 +933,8 @@ class MainActivity : AppCompatActivity() {
                                 val player = MediaPlayer()
                                 recordingPlayer = player
                                 val dialog = AlertDialog.Builder(this).setTitle("Прослушивание")
-                                    .setMessage(file.name).setPositiveButton("Стоп", null).create()
+                                    .setMessage(RecordingConversationExport.displayName(file))
+                                    .setPositiveButton("Стоп", null).create()
                                 dialog.setOnDismissListener {
                                     if (recordingPlayer === player) recordingPlayer = null
                                     player.release()
@@ -966,7 +971,8 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun recordingLabel(file: File): String = "${file.name}\n${file.length() / 1024} КБ"
+    private fun recordingLabel(file: File): String =
+        "${RecordingConversationExport.displayName(file)}\n${file.length() / 1024} КБ"
 
     private fun showRecordingSelection(
         files: List<File>,
@@ -1001,9 +1007,10 @@ class MainActivity : AppCompatActivity() {
             val started = if (selectedConversations.isEmpty()) {
                 selectedFiles.isNotEmpty() && shareAudioRecordings(selectedFiles)
             } else {
-                exportRecordingsZip { outputDir ->
-                    RecordingConversationExport.writeBatchZip(selectedConversations, selectedFiles, outputDir)
-                }
+                prepareConversationAudio(
+                    prepare = { selectedConversations.map(::prepareConversationFile) + selectedFiles },
+                    onReady = { shareAudioRecordings(it.distinct()) }
+                )
             }
             if (started) dialog.dismiss()
         }
@@ -1025,16 +1032,20 @@ class MainActivity : AppCompatActivity() {
             return false
         }
         try {
-            val streams = ArrayList(files.map { FileProvider.getUriForFile(this, "$packageName.fileprovider", it) })
+            val names = files.map { RecordingConversationExport.displayName(it) }
+            val streams = ArrayList(files.zip(names).map { (file, name) ->
+                FileProvider.getUriForFile(this, "$packageName.fileprovider", file, name)
+            })
             val mimeTypes = files.map { if (it.extension.equals("wav", ignoreCase = true)) "audio/wav" else "audio/mp4" }
             val share = Intent(if (streams.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
                 type = mimeTypes.distinct().singleOrNull() ?: "audio/*"
                 if (streams.size == 1) {
                     putExtra(Intent.EXTRA_STREAM, streams.first())
+                    putExtra(Intent.EXTRA_SUBJECT, names.first())
                 } else {
                     putParcelableArrayListExtra(Intent.EXTRA_STREAM, streams)
                 }
-                clipData = ClipData.newRawUri("PocketHUD audio", streams.first()).apply {
+                clipData = ClipData.newRawUri(names.first(), streams.first()).apply {
                     streams.drop(1).forEach { addItem(ClipData.Item(it)) }
                 }
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -1079,14 +1090,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun promptConversationAction(conversation: RecordingConversationExport.Conversation) {
+        val isWav = conversation.files.all { it.extension.equals("wav", ignoreCase = true) }
+        val actions = if (isWav) {
+            arrayOf("Поделиться одним WAV", "Конспект всего разговора", "Сохранённые конспекты", "Удалить аудио разговора")
+        } else {
+            arrayOf("Поделиться аудио", "Удалить аудио разговора")
+        }
         AlertDialog.Builder(this)
             .setTitle(conversation.label)
-            .setItems(arrayOf("Выгрузить ZIP", "Удалить аудио разговора")) { _, which ->
-                when (which) {
-                    0 -> exportRecordingsZip { outputDir ->
-                        RecordingConversationExport.writeZip(conversation, outputDir)
+            .setItems(actions) { _, which ->
+                if (which == actions.lastIndex) {
+                    confirmDeleteConversationAudio(conversation)
+                } else {
+                    prepareConversationAudio(prepare = { prepareConversationFile(conversation) }) { file ->
+                        when (which) {
+                            0 -> shareAudioRecordings(listOf(file))
+                            1 -> promptAudioSummary(file)
+                            2 -> showSavedSummariesDialog(file)
+                        }
                     }
-                    1 -> confirmDeleteConversationAudio(conversation)
                 }
             }
             .setNegativeButton("Отмена", null)
@@ -1152,8 +1174,10 @@ class MainActivity : AppCompatActivity() {
 
                 try {
                     val result = RecordingCleanup.executePlan(plan, recordsDir)
-                    val freedFormatted = RecordingCleanup.formatBytes(result.bytesFreed)
                     if (result.isSuccess) {
+                        RecordingConversationExport.preparedWavDirectory(preparedConversationDir(), conversation)
+                            .walkBottomUp().filter { it.isFile && it.extension == "wav" }.forEach { it.delete() }
+                        val freedFormatted = RecordingCleanup.formatBytes(result.bytesFreed)
                         val missingNote = if (result.missing > 0) " (уже отсутствовало: ${result.missing})" else ""
                         Toast.makeText(
                             this,
@@ -1243,7 +1267,15 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun exportRecordingsZip(createArchive: (File) -> File): Boolean {
+    private fun preparedConversationDir(): File = File(filesDir, "conversation_audio")
+
+    private fun prepareConversationFile(conversation: RecordingConversationExport.Conversation): File {
+        val single = conversation.files.singleOrNull()
+        if (single != null && single.extension.equals("m4a", ignoreCase = true)) return single
+        return RecordingConversationExport.prepareWav(conversation, preparedConversationDir())
+    }
+
+    private fun <T> prepareConversationAudio(prepare: () -> T, onReady: (T) -> Unit): Boolean {
         if (conversationExportProgressDialog?.isShowing == true) {
             Toast.makeText(this, "Экспорт уже выполняется...", Toast.LENGTH_SHORT).show()
             return false
@@ -1251,8 +1283,8 @@ class MainActivity : AppCompatActivity() {
 
         val reqId = ++activeConversationExportReqId
         val progressDialog = AlertDialog.Builder(this).apply {
-            setTitle("Экспорт аудио")
-            setMessage("Формирование ZIP-архива...")
+            setTitle("Подготовка разговора")
+            setMessage("Собираю аудио в один файл…")
             setCancelable(false)
             setNegativeButton("Отмена") { _, _ ->
                 activeConversationExportReqId++
@@ -1266,11 +1298,10 @@ class MainActivity : AppCompatActivity() {
         progressDialog.show()
 
         val activityRef = java.lang.ref.WeakReference(this)
-        val outputDir = File(filesDir, "conversation_exports")
 
         conversationExportThread = Thread({
             try {
-                val zipFile = createArchive(outputDir)
+                val prepared = prepare()
                 activityRef.get()?.let { act ->
                     act.runOnUiThread {
                         if (act.isFinishing || act.isDestroyed) return@runOnUiThread
@@ -1278,7 +1309,7 @@ class MainActivity : AppCompatActivity() {
                         act.conversationExportThread = null
                         act.conversationExportProgressDialog?.dismiss()
                         act.conversationExportProgressDialog = null
-                        act.shareConversationZip(zipFile)
+                        onReady(prepared)
                     }
                 }
             } catch (e: Exception) {
@@ -1290,35 +1321,15 @@ class MainActivity : AppCompatActivity() {
                         act.conversationExportProgressDialog?.dismiss()
                         act.conversationExportProgressDialog = null
                         AlertDialog.Builder(act)
-                            .setTitle("Ошибка экспорта ZIP")
-                            .setMessage(e.message ?: "Не удалось создать архив")
+                            .setTitle("Не удалось подготовить аудио")
+                            .setMessage(e.message ?: "Не удалось собрать разговор")
                             .setPositiveButton("Закрыть", null)
                             .show()
                     }
                 }
             }
-        }, "PocketHUD-export-zip").also { it.start() }
+        }, "PocketHUD-prepare-conversation").also { it.start() }
         return true
-    }
-
-    private fun shareConversationZip(zipFile: File) {
-        try {
-            val uri: Uri = FileProvider.getUriForFile(
-                this,
-                "${applicationContext.packageName}.fileprovider",
-                zipFile
-            )
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/zip"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                clipData = ClipData.newRawUri(zipFile.name, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "PocketHUD Conversation Export")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            startActivity(Intent.createChooser(shareIntent, "Поделиться архивом аудио"))
-        } catch (e: Exception) {
-            Toast.makeText(this, "Ошибка отправки архива: ${e.message}", Toast.LENGTH_LONG).show()
-        }
     }
 
     private fun promptAudioSummary(file: File) {
@@ -1436,7 +1447,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Суть по аудио (${file.name})")
+            .setTitle("Суть по аудио (${RecordingConversationExport.displayName(file)})")
             .setView(dialogView)
             .setPositiveButton("Сформировать суть", null)
             .setNegativeButton("Отмена", null)
@@ -1587,20 +1598,47 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestAiSummary() {
-        val turns = PocketService.getSessionDialogueTurns()
+        val turns = PocketService.getSessionDialogueTurns().filter {
+            it.italianText.isNotBlank() || it.russianText.isNotBlank()
+        }
         if (turns.isEmpty()) {
-            Toast.makeText(this, "История диалога пуста. Запустите сервис и проведите диалог!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "В текущем диалоге нет распознанных реплик", Toast.LENGTH_SHORT).show()
             return
         }
 
-        Toast.makeText(this, "⚡ Формирование текстового AI-конспекта диалога...", Toast.LENGTH_LONG).show()
-
-        PocketService.generateSessionAiSummary(this) { success, result ->
+        val apiKey = getSharedPreferences(prefsName, Context.MODE_PRIVATE).getString(keyApiKey, "").orEmpty()
+        if (apiKey.isBlank()) {
+            Toast.makeText(this, "Укажи API-ключ Gemini в настройках", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (textSummaryCall != null) return
+        val requestId = ++textSummaryRequestId
+        val progress = AlertDialog.Builder(this)
+            .setTitle("Текстовый конспект")
+            .setMessage("Gemini обрабатывает распознанные реплики…")
+            .setCancelable(false)
+            .setNegativeButton("Отмена") { _, _ ->
+                textSummaryRequestId++
+                textSummaryCall?.cancel()
+                textSummaryCall = null
+            }
+            .show()
+        val dialogue = DialogueHistoryManager.formatDialogueText(turns, includeOriginal = true)
+        textSummaryCall = textSummaryApi.requestTextSummary(dialogue, apiKey) { result ->
             runOnUiThread {
-                if (success) {
-                    showAiSummaryDialog(result, "⚡ AI-Конспект диалога (текстовый)")
-                } else {
-                    Toast.makeText(this@MainActivity, result, Toast.LENGTH_LONG).show()
+                if (isFinishing || isDestroyed || requestId != textSummaryRequestId) return@runOnUiThread
+                textSummaryCall = null
+                progress.dismiss()
+                when (result) {
+                    is AudioSummaryResult.Success -> {
+                        DialogueHistoryManager.saveSessionSummary(this, result.summaryMarkdown, turns.first().timestamp)
+                        showAiSummaryDialog(result.summaryMarkdown, "Текстовый конспект диалога")
+                    }
+                    is AudioSummaryResult.Error -> AlertDialog.Builder(this)
+                        .setTitle("Ошибка конспекта")
+                        .setMessage(result.userMessage)
+                        .setPositiveButton("Закрыть", null)
+                        .show()
                 }
             }
         }
@@ -2519,7 +2557,7 @@ class MainActivity : AppCompatActivity() {
                     .setTitle("Конспект встречи")
                     .setItems(arrayOf(
                         "🎙 Суть по аудио (из записей Live)",
-                        "📝 Текстовый конспект диалога (устаревший метод)"
+                        "📝 Текстовый конспект диалога"
                     )) { _, which ->
                         if (which == 0) {
                             showAudioRecordings()
@@ -3289,6 +3327,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        textSummaryRequestId++
+        textSummaryCall?.cancel()
+        textSummaryCall = null
         recordingPlayer?.release()
         recordingPlayer = null
         audioSummaryProgressDialog?.dismiss()

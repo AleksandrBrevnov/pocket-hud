@@ -11,8 +11,8 @@ android {
         applicationId = "com.aleksandr.pockethud"
         minSdk = 26
         targetSdk = 34
-        versionCode = 79
-        versionName = "1.0.75"
+        versionCode = 80
+        versionName = "1.0.76"
     }
 
     signingConfigs {
