@@ -1174,10 +1174,10 @@ class MainActivity : AppCompatActivity() {
 
                 try {
                     val result = RecordingCleanup.executePlan(plan, recordsDir)
+                    val freedFormatted = RecordingCleanup.formatBytes(result.bytesFreed)
                     if (result.isSuccess) {
                         RecordingConversationExport.preparedWavDirectory(preparedConversationDir(), conversation)
                             .walkBottomUp().filter { it.isFile && it.extension == "wav" }.forEach { it.delete() }
-                        val freedFormatted = RecordingCleanup.formatBytes(result.bytesFreed)
                         val missingNote = if (result.missing > 0) " (уже отсутствовало: ${result.missing})" else ""
                         Toast.makeText(
                             this,
