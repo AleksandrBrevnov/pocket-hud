@@ -953,7 +953,7 @@ class PocketService : Service() {
             packageManager.getPackageInfo(packageName, 0).versionName
         }.getOrNull() ?: "unknown"
         logD3200("--- START PocketHUD $installedVersion ---")
-        activeAudioSource = "Soundcore Work BLE"
+        activeAudioSource = "Soundcore BLE Diagnostic (без захвата аудио)"
         d3200Input = D3200BleInput(applicationContext, { status ->
             if (d3200Epoch == epoch && isRunning) {
                 d3200Status = status
@@ -967,7 +967,7 @@ class PocketService : Service() {
                 logD3200("closed pcmSentToGemini=${d3200PcmSent.get()} queueDrops=${d3200PcmDropped.get()}")
                 if (d3200Epoch != epoch && selectedMicSource == MicSource.SOUNDCORE_D3200) startRecording()
             }
-        }, ::logD3200).also { it.start() }
+        }, ::logD3200, diagnosticOnly = true).also { it.start() }
     }
 
     private fun stopD3200(reason: String) {

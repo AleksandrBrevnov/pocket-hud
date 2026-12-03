@@ -2252,7 +2252,7 @@ class MainActivity : AppCompatActivity() {
         }
         micSelectorBar.addView(micBluetoothBtn)
         micSoundcoreBtn = TextView(this).apply {
-            text = "📡 Soundcore Work"
+            text = "📡 Soundcore BLE тест"
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER

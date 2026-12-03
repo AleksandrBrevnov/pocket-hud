@@ -1,0 +1,7 @@
+# 1.0.78 BLE diagnostic — D3200 firmware 03.68
+
+The owner reports 03.68 and verified official-app recording plus FreeBuds media with HFP disabled. This proves coexistence, not live BLE audio availability. OpenBean reports live audio on a different firmware, not established on 03.68.
+
+This separate diagnostic build temporarily replaces only the Soundcore BLE source with a bounded non-destructive probe: INFO first, standard ECDH check, ordinary modern and legacy file-list metadata replies, then 30 seconds observing recording events. No file/audio requests, recording control, credential extraction, authentication attempt, rebind, reset, deletion, or firmware change. Logs contain status/lengths and validated firmware, not raw payloads, identifiers, or secrets. GATT disconnect may nevertheless affect a test recording on some firmware; use disposable recordings only. Other mic sources retain 1.0.77 behavior. Existing translation service still establishes its normal Gemini Live connection before starting BLE; the diagnostic sends no PCM. No live translation is claimed in this mode. The normal BLE state machine remains in source and is not changed.
+
+Device test: stop official Soundcore app, disable Soundcore phone calls, keep FreeBuds media enabled. Choose Soundcore BLE test, start service; wait for passive status, press recorder's record button, play music; stop Pocket HUD after diagnostic completes and export pockethud-soundcore.log. Do not send raw Bluetooth captures or keys.

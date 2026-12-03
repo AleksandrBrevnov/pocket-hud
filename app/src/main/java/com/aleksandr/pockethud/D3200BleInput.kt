@@ -31,7 +31,8 @@ internal class D3200BleInput(
     private val onClosed: () -> Unit,
     private val onTrace: (String) -> Unit,
     /** Optional authorized, local-only provider. No credentials are bundled or auto-extracted. */
-    private val authCredentials: (() -> D3200AuthCredentials?)? = null
+    private val authCredentials: (() -> D3200AuthCredentials?)? = null,
+    private val diagnosticOnly: Boolean = false
 ) {
     private val thread = HandlerThread("PocketHUD-D3200").apply { start() }
     private val handler = Handler(thread.looper)
@@ -73,6 +74,11 @@ internal class D3200BleInput(
         setDeadline(ms, ::sessionTimeout)
     }, ::decode, ::finish, onTrace, authCredentials = authCredentials,
         boundInAdvertisement = { boundAdvertised })
+
+    private val diagnostic = D3200DiagnosticSession(
+        ::enqueue, ::report, { ms -> setDeadline(ms, ::sessionTimeout) },
+        ::finish, onTrace, { boundAdvertised }
+    )
 
     fun start() = post {
         val adapter = checkNotNull(context.getSystemService(BluetoothManager::class.java)?.adapter) {
@@ -118,7 +124,7 @@ internal class D3200BleInput(
             if (link !== gatt) return@post
             if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
                 report("GATT отключён, код=$status")
-                session.disconnected()
+                if (diagnosticOnly) diagnostic.stop() else session.disconnected()
             } else if (newState == BluetoothProfile.STATE_CONNECTED) {
                 report("GATT подключён")
                 if (link.requestMtu(247)) setDeadline(5000) { discover(link) }
@@ -159,7 +165,7 @@ internal class D3200BleInput(
             check(status == BluetoothGatt.GATT_SUCCESS) { "Уведомления D3200 отклонены, код=$status" }
             subscribed = true
             report("Уведомления активны, MTU=$mtu")
-            session.begin()
+            if (diagnosticOnly) diagnostic.begin() else session.begin()
         }
 
         override fun onCharacteristicWrite(link: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) = post {
@@ -185,7 +191,7 @@ internal class D3200BleInput(
         if (link === gatt && subscribed) {
             for (frame in parser.append(value)) {
                 traceReceived(frame)
-                session.receive(frame)
+                if (diagnosticOnly) diagnostic.receive(frame) else session.receive(frame)
             }
         }
     }
@@ -246,6 +252,12 @@ internal class D3200BleInput(
     private fun hex(value: Int): String = (value and 255).toString(16).padStart(2, '0').uppercase()
 
     private fun enqueue(frame: ByteArray) {
+        if (diagnosticOnly) {
+            val command = (D3200Protocol.u8(frame, 5) shl 8) or D3200Protocol.u8(frame, 6)
+            check(command in setOf(0x0101, 0x2e01, 0x1b0e, 0x1a0e)) {
+                "Команда запрещена в BLE-диагностике"
+            }
+        }
         val commandPayload = if (frame.size >= 10 && frame[5].toInt() and 0xff == 0x1a &&
             frame[6].toInt() and 0xff == 0x07) {
             val payloadBytes = frame.size - 10
@@ -328,14 +340,14 @@ internal class D3200BleInput(
     }
 
     private fun sessionTimeout() {
-        session.timeout()
+        if (diagnosticOnly) diagnostic.timeout() else session.timeout()
     }
 
     private fun shutdown() {
         if (shuttingDown) return
         shuttingDown = true
         handler.removeCallbacks(drain)
-        session.stop()
+        if (diagnosticOnly) diagnostic.stop() else session.stop()
     }
 
     private fun finish() {
@@ -344,6 +356,7 @@ internal class D3200BleInput(
         finished = true
         handler.removeCallbacksAndMessages(null)
         session.discard()
+        diagnostic.discard()
         runCatching { stopScan() }.onFailure { Log.w(TAG, "Не удалось остановить сканирование") }
         runCatching { decoder?.close() }.onFailure { Log.w(TAG, "Не удалось освободить декодер") }
         val link = gatt
