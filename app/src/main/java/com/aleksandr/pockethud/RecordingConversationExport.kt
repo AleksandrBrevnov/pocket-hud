@@ -201,6 +201,63 @@ object RecordingConversationExport {
         return "$count $word"
     }
 
+    /** Reconstructed single WAV export; preserve ZIP export for non-WAV or incomplete sessions. */
+    @Throws(IOException::class)
+    fun prepareWav(conversation: Conversation, outputDir: File): File {
+        checkCancelled()
+        require(conversation.files.isNotEmpty()) { "Нет аудио для экспорта" }
+        val parsed = conversation.files.map(::parseFileInfo)
+        require(parsed.all { it.file.isFile && it.file.extension.equals("wav", true) }) {
+            "Склейка доступна для WAV-записей Live"
+        }
+        val session = parsed.first().sessionId
+        require(parsed.all { it.sessionId == session } && (session != null || parsed.size == 1)) {
+            "Записи относятся к разным разговорам"
+        }
+        val ordered = parsed.sortedBy { it.index ?: 0 }
+        if (session != null) {
+            require(ordered.map { it.index } == (1..ordered.size).toList()) {
+                "В разговоре есть пропущенные части"
+            }
+            require(ordered.none { part ->
+                part.file.parentFile?.listFiles()?.any { candidate ->
+                    val name = candidate.name
+                    (name.contains(".part") || name.contains(".incomplete")) && name.contains(session)
+                } == true
+            }) { "В разговоре есть незавершённая часть" }
+        }
+        val infos = ordered.map { checkCancelled(); WavAudioClip.parseHeader(it.file) }
+        val total = infos.sumOf { it.dataSize }
+        val header = WavAudioClip.pcmHeader(total)
+        require(outputDir.isDirectory || outputDir.mkdirs()) { "Не удалось создать папку для аудио" }
+        val target = File(outputDir, "conversation_${safeKey(conversation.key)}_${UUID.randomUUID().toString().take(8)}.wav")
+        val temp = File(outputDir, target.name + ".part")
+        try {
+            FileOutputStream(temp).buffered().use { out ->
+                out.write(header)
+                val buffer = ByteArray(64 * 1024)
+                ordered.zip(infos).forEach { (part, info) ->
+                    java.io.RandomAccessFile(part.file, "r").use { input ->
+                        input.seek(info.dataOffset)
+                        var left = info.dataSize
+                        while (left > 0L) {
+                            checkCancelled()
+                            val n = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+                            if (n <= 0) throw IOException("Не удалось прочитать WAV: ${part.file.name}")
+                            out.write(buffer, 0, n)
+                            left -= n.toLong()
+                        }
+                    }
+                }
+            }
+            checkCancelled()
+            Files.move(temp.toPath(), target.toPath())
+            return target
+        } finally {
+            temp.delete()
+        }
+    }
+
     @Throws(IOException::class)
     fun writeZip(conversation: Conversation, outputDir: File): File {
         return writeArchive(

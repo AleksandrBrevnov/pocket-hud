@@ -70,6 +70,10 @@ class MainActivity : AppCompatActivity() {
     private var conversationExportProgressDialog: AlertDialog? = null
     private var activeConversationExportReqId: Long = 0L
     private var conversationExportThread: Thread? = null
+    private val textSummaryApi by lazy { AudioSummaryApi() }
+    private var textSummaryCall: okhttp3.Call? = null
+    private var textSummaryRequestId = 0L
+    private var textSummaryDialog: AlertDialog? = null
 
     enum class ScreenMode {
         DIALOGUE,
@@ -1081,12 +1085,15 @@ class MainActivity : AppCompatActivity() {
     private fun promptConversationAction(conversation: RecordingConversationExport.Conversation) {
         AlertDialog.Builder(this)
             .setTitle(conversation.label)
-            .setItems(arrayOf("Выгрузить ZIP", "Удалить аудио разговора")) { _, which ->
+            .setItems(arrayOf("Выгрузить единый WAV", "Выгрузить ZIP", "Удалить аудио разговора")) { _, which ->
                 when (which) {
                     0 -> exportRecordingsZip { outputDir ->
+                        RecordingConversationExport.prepareWav(conversation, outputDir)
+                    }
+                    1 -> exportRecordingsZip { outputDir ->
                         RecordingConversationExport.writeZip(conversation, outputDir)
                     }
-                    1 -> confirmDeleteConversationAudio(conversation)
+                    2 -> confirmDeleteConversationAudio(conversation)
                 }
             }
             .setNegativeButton("Отмена", null)
@@ -1252,7 +1259,7 @@ class MainActivity : AppCompatActivity() {
         val reqId = ++activeConversationExportReqId
         val progressDialog = AlertDialog.Builder(this).apply {
             setTitle("Экспорт аудио")
-            setMessage("Формирование ZIP-архива...")
+            setMessage("Подготовка аудиофайлов...")
             setCancelable(false)
             setNegativeButton("Отмена") { _, _ ->
                 activeConversationExportReqId++
@@ -1278,7 +1285,8 @@ class MainActivity : AppCompatActivity() {
                         act.conversationExportThread = null
                         act.conversationExportProgressDialog?.dismiss()
                         act.conversationExportProgressDialog = null
-                        act.shareConversationZip(zipFile)
+                        if (zipFile.extension.equals("wav", ignoreCase = true)) act.shareAudioRecordings(listOf(zipFile))
+                        else act.shareConversationZip(zipFile)
                     }
                 }
             } catch (e: Exception) {
@@ -1290,7 +1298,7 @@ class MainActivity : AppCompatActivity() {
                         act.conversationExportProgressDialog?.dismiss()
                         act.conversationExportProgressDialog = null
                         AlertDialog.Builder(act)
-                            .setTitle("Ошибка экспорта ZIP")
+                            .setTitle("Ошибка экспорта аудио")
                             .setMessage(e.message ?: "Не удалось создать архив")
                             .setPositiveButton("Закрыть", null)
                             .show()
@@ -1587,20 +1595,40 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestAiSummary() {
-        val turns = PocketService.getSessionDialogueTurns()
-        if (turns.isEmpty()) {
-            Toast.makeText(this, "История диалога пуста. Запустите сервис и проведите диалог!", Toast.LENGTH_SHORT).show()
+        val turns = PocketService.getSessionDialogueTurns().map { it.copy() }
+        val dialogue = DialogueHistoryManager.formatDialogueText(turns, true)
+        val apiKey = getSharedPreferences(prefsName, Context.MODE_PRIVATE).getString(keyApiKey, "").orEmpty()
+        if (dialogue.isBlank() || apiKey.isBlank()) {
+            Toast.makeText(this, if (apiKey.isBlank()) "Укажи API-ключ Gemini в настройках"
+                else "В текущем диалоге нет распознанных реплик", Toast.LENGTH_LONG).show()
             return
         }
-
-        Toast.makeText(this, "⚡ Формирование текстового AI-конспекта диалога...", Toast.LENGTH_LONG).show()
-
-        PocketService.generateSessionAiSummary(this) { success, result ->
+        textSummaryCall?.cancel()
+        textSummaryDialog?.dismiss()
+        val id = ++textSummaryRequestId
+        val dialog = AlertDialog.Builder(this).setTitle("Текстовый конспект")
+            .setMessage("Gemini обрабатывает распознанные реплики…")
+            .setCancelable(false)
+            .setNegativeButton("Отмена") { _, _ ->
+                textSummaryRequestId++
+                textSummaryCall?.cancel()
+                textSummaryCall = null
+                textSummaryDialog = null
+            }.create()
+        textSummaryDialog = dialog
+        dialog.show()
+        textSummaryCall = textSummaryApi.requestTextSummary(dialogue, apiKey) { result ->
             runOnUiThread {
-                if (success) {
-                    showAiSummaryDialog(result, "⚡ AI-Конспект диалога (текстовый)")
-                } else {
-                    Toast.makeText(this@MainActivity, result, Toast.LENGTH_LONG).show()
+                if (isFinishing || isDestroyed || id != textSummaryRequestId) return@runOnUiThread
+                textSummaryCall = null
+                textSummaryDialog = null
+                dialog.dismiss()
+                when (result) {
+                    is AudioSummaryResult.Success -> {
+                        DialogueHistoryManager.saveSessionSummary(this, result.summaryMarkdown)
+                        showAiSummaryDialog(result.summaryMarkdown, "⚡ AI-Конспект диалога (текстовый)")
+                    }
+                    is AudioSummaryResult.Error -> Toast.makeText(this, result.userMessage, Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -3289,6 +3317,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        textSummaryRequestId++
+        textSummaryCall?.cancel()
+        textSummaryCall = null
+        textSummaryDialog?.dismiss()
+        textSummaryDialog = null
         recordingPlayer?.release()
         recordingPlayer = null
         audioSummaryProgressDialog?.dismiss()

@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioDeviceCallback
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -209,7 +210,7 @@ class PocketService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var webSocket: WebSocket? = null
     private var audioRecord: AudioRecord? = null
-    private var audioTrack: AudioTrack? = null
+    @Volatile private var audioTrack: AudioTrack? = null
 
     // Аппаратные эффекты Android DSP
     private var hwAgc: AutomaticGainControl? = null
@@ -608,6 +609,11 @@ class PocketService : Service() {
         currentInstance = this
         createNotificationChannels()
         logEvent("SERVICE_CREATE")
+        runCatching {
+            val manager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            manager?.registerAudioDeviceCallback(soundcoreDeviceCallback, mainHandler)
+            audioCallbackRegistered = manager != null
+        }.onFailure { logEvent("AUDIO_DEVICE_CALLBACK_ERROR", it.javaClass.simpleName) }
         try {
             LocalTranslateManager.initialize(this)
         } catch (e: Exception) {
@@ -1466,6 +1472,30 @@ class PocketService : Service() {
     @Volatile private var soundcoreHfpRequired = false
     private var soundcoreRecoveryAttempts = 0
     @Volatile private var soundcoreRecoveryPending = false
+    private var audioCallbackRegistered = false
+    private val soundcoreDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            if (addedDevices.any { it.isSink }) updateSoundcoreOutput()
+        }
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            if (removedDevices.any { it.isSink }) updateSoundcoreOutput()
+        }
+    }
+
+    private fun updateSoundcoreOutput() {
+        if (!isRunning || !soundcoreHfpRequired || selectedMicSource != MicSource.BLUETOOTH ||
+            selectedEngine != TranslationEngine.LIVE_WEBSOCKET) return
+        val track = audioTrack ?: return
+        val manager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val sink = mediaBluetoothOutput(manager)
+            ?: manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+        expectedBluetoothOutputId = sink?.id
+        if (sink != null) {
+            val accepted = runCatching { track.setPreferredDevice(sink) }.getOrDefault(false)
+            logEvent("SOUNDCORE_OUTPUT_PREFERRED", "device=${describeAudioDevice(sink)} accepted=$accepted")
+        }
+    }
     @Volatile private var expectedBluetoothOutputId: Int? = null
 
     private fun isBluetoothInput(device: AudioDeviceInfo): Boolean =
@@ -1973,9 +2003,8 @@ class PocketService : Service() {
             var lastOutputRoute: String? = null
             var routeMismatchSince = 0L
             var lastHealthLogAt = 0L
-            var lastPlaybackHead = audioTrack?.playbackHeadPosition ?: 0
-            var lastHeadProgressAt = System.currentTimeMillis()
-            var bytesAtLastHeadProgress = audioPlaybackBytesWritten.get()
+            val playbackWatchdog = PlaybackStallWatchdog()
+            var lastMediaCheckAt = 0L
 
             while (isRunning && !Thread.currentThread().isInterrupted) {
                 try {
@@ -2020,7 +2049,8 @@ class PocketService : Service() {
                     val now = System.currentTimeMillis()
                     // Soundcore stays in communication mode; only the media sink may change.
                     if (soundcoreHfpRequired && !forceSpeakerOutput &&
-                        (lastOutputRoute == null || now - lastHealthLogAt >= 2000L)) {
+                        (lastOutputRoute == null || now - lastMediaCheckAt >= 2000L)) {
+                        lastMediaCheckAt = now
                         val manager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                         val output = manager?.let { mediaBluetoothOutput(it) }
                             ?: manager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -2101,12 +2131,7 @@ class PocketService : Service() {
                     }
 
                     val playbackHead = track.playbackHeadPosition
-                    if (playbackHead != lastPlaybackHead) {
-                        lastPlaybackHead = playbackHead
-                        lastHeadProgressAt = now
-                        bytesAtLastHeadProgress = audioPlaybackBytesWritten.get()
-                    } else if (audioPlaybackBytesWritten.get() - bytesAtLastHeadProgress >= 24_000L &&
-                        now - lastHeadProgressAt >= 3000L) {
+                    if (playbackWatchdog.onWrite(android.os.SystemClock.elapsedRealtime(), playbackHead, written)) {
                         requestAudioOutputRecovery(
                             track,
                             "playback_head_stalled head=$playbackHead bytesWritten=${audioPlaybackBytesWritten.get()}"
@@ -3057,6 +3082,7 @@ class PocketService : Service() {
                 }
                 soundcoreRecoveryAttempts++
                 setupAudioRouting()
+                updateSoundcoreOutput()
                 mainHandler.postDelayed({
                     if (isRunning && selectedMicSource == MicSource.BLUETOOTH &&
                         selectedEngine == TranslationEngine.LIVE_WEBSOCKET && audioRecord == null &&
@@ -4269,6 +4295,13 @@ class PocketService : Service() {
     }
 
     override fun onDestroy() {
+        if (audioCallbackRegistered) {
+            runCatching {
+                (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)
+                    ?.unregisterAudioDeviceCallback(soundcoreDeviceCallback)
+            }
+            audioCallbackRegistered = false
+        }
         logD3200("service_on_destroy engine=$selectedEngine mic=$selectedMicSource state=$connectionState running=$isRunning")
         isRunning = false
         stopD3200("service_destroy")

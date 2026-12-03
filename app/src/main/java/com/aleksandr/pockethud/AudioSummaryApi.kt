@@ -133,6 +133,63 @@ class AudioSummaryApi(
         }
     }
 
+    fun requestTextSummary(dialogue: String, apiKey: String,
+        onResult: (AudioSummaryResult) -> Unit): okhttp3.Call? {
+        val key = apiKey.trim()
+        if (key.isEmpty() || dialogue.isBlank()) {
+            onResult(AudioSummaryResult.Error(if (key.isEmpty())
+                "Укажи API-ключ Gemini в настройках" else "В диалоге нет распознанных реплик"))
+            return null
+        }
+        val prompt = """
+            Составь конспект разговора на русском по расшифровке ниже.
+            Укажи тему, важные факты, договорённости, сроки и неясности.
+            Сохраняй имена, суммы, даты и отрицания. Не добавляй сведений от себя.
+
+            Расшифровка:
+            $dialogue
+        """.trimIndent()
+        val body = JSONObject().put("contents", JSONArray().put(
+            JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
+        val request = Request.Builder().url("$baseUrl/v1beta/models/$MODEL_NAME:generateContent")
+            .header("x-goog-api-key", key)
+            .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
+        return client.newCall(request).also { call ->
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: IOException) {
+                    onResult(AudioSummaryResult.Error(if (call.isCanceled()) "Запрос отменён" else "Ошибка сети: ${e.message}", e))
+                }
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    val result = try {
+                        response.use { readSummaryResponse(it) }
+                    } catch (e: Exception) {
+                        AudioSummaryResult.Error("Ошибка ответа Gemini: ${e.message}", e)
+                    }
+                    onResult(result)
+                }
+            })
+        }
+    }
+
+    private fun readSummaryResponse(response: okhttp3.Response): AudioSummaryResult {
+        if (!response.isSuccessful) return handleHttpError(response, "генерации конспекта")
+        val json = JSONObject(response.body?.string().orEmpty())
+        val candidate = json.optJSONArray("candidates")?.optJSONObject(0)
+            ?: return AudioSummaryResult.Error("Gemini вернул пустой или заблокированный ответ")
+        val reason = candidate.optString("finishReason")
+        if (reason != "STOP") return AudioSummaryResult.Error("Генерация конспекта завершилась со статусом: $reason")
+        val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
+            ?: return AudioSummaryResult.Error("Gemini вернул пустой текст конспекта")
+        val summary = buildString {
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                if (!part.optBoolean("thought", false)) append(part.optString("text", ""))
+            }
+        }.trim()
+        return if (summary.isNotEmpty()) AudioSummaryResult.Success(summary)
+            else AudioSummaryResult.Error("Gemini вернул пустой текст конспекта")
+    }
+
     private fun executePipeline(
         audioFile: File,
         cleanKey: String,

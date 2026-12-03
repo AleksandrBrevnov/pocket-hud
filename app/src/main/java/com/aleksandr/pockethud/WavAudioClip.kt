@@ -172,6 +172,26 @@ object WavAudioClip {
     /**
      * Extracts a frame-accurate PCM clip into a valid temporary WAV file without altering the original.
      */
+    fun pcmHeader(dataSize: Long): ByteArray {
+        require(dataSize > 0L && dataSize % 2L == 0L && dataSize <= 0xffffffffL - 36L) {
+            "Invalid PCM16 RIFF size: $dataSize"
+        }
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        header.put("RIFF".toByteArray(Charsets.US_ASCII))
+        header.putInt((36L + dataSize).toInt())
+        header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
+        header.putInt(16)
+        header.putShort(1.toShort())
+        header.putShort(1.toShort())
+        header.putInt(16000)
+        header.putInt(32000)
+        header.putShort(2.toShort())
+        header.putShort(16.toShort())
+        header.put("data".toByteArray(Charsets.US_ASCII))
+        header.putInt(dataSize.toInt())
+        return header.array()
+    }
+
     fun extractClip(
         sourceFile: File,
         startSeconds: Double,
@@ -197,24 +217,8 @@ object WavAudioClip {
             destParent.mkdirs()
         }
 
-        // Build 44-byte standard RIFF header
-        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-        header.put("RIFF".toByteArray(Charsets.US_ASCII))
-        header.putInt((36L + slicePcmBytes).toInt())
-        header.put("WAVE".toByteArray(Charsets.US_ASCII))
-        header.put("fmt ".toByteArray(Charsets.US_ASCII))
-        header.putInt(16)
-        header.putShort(1.toShort()) // PCM
-        header.putShort(1.toShort()) // mono
-        header.putInt(16000)
-        header.putInt(32000)
-        header.putShort(2.toShort()) // block align
-        header.putShort(16.toShort()) // bits per sample
-        header.put("data".toByteArray(Charsets.US_ASCII))
-        header.putInt(slicePcmBytes.toInt())
-
         FileOutputStream(destinationFile).use { fos ->
-            fos.write(header.array())
+            fos.write(pcmHeader(slicePcmBytes))
             RandomAccessFile(sourceFile, "r").use { raf ->
                 val sourceOffset = info.dataOffset + (startFrame * 2L)
                 raf.seek(sourceOffset)
