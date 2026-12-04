@@ -69,6 +69,8 @@ class MainActivity : AppCompatActivity() {
     private val textSummaryApi by lazy { AudioSummaryApi() }
     private var textSummaryCall: okhttp3.Call? = null
     private var textSummaryRequestId = 0L
+    private var textSummaryDialog: AlertDialog? = null
+    private var bleDiagnostic: D3200BleInput? = null
     private var activeAudioSummaryReqId: Long = 0L
     private var conversationExportProgressDialog: AlertDialog? = null
     private var activeConversationExportReqId: Long = 0L
@@ -796,8 +798,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun shareLogFile() {
-        val soundcore = currentMicSource == MicSource.SOUNDCORE_D3200
+    private fun shareLogFile(soundcore: Boolean = currentMicSource == MicSource.SOUNDCORE_D3200) {
         val logFile = if (soundcore) PocketService.getD3200LogFile(this) else PocketService.getLogFile(this)
         if (soundcore && (!logFile.isFile || logFile.length() == 0L)) {
             Toast.makeText(this, "Сначала запусти сеанс Soundcore Work", Toast.LENGTH_SHORT).show()
@@ -1036,7 +1037,13 @@ class MainActivity : AppCompatActivity() {
             val streams = ArrayList(files.zip(names).map { (file, name) ->
                 FileProvider.getUriForFile(this, "$packageName.fileprovider", file, name)
             })
-            val mimeTypes = files.map { if (it.extension.equals("wav", ignoreCase = true)) "audio/wav" else "audio/mp4" }
+            val mimeTypes = files.map {
+                when (it.extension.lowercase(Locale.ROOT)) {
+                    "wav" -> "audio/wav"
+                    "zip" -> "application/zip"
+                    else -> "audio/mp4"
+                }
+            }
             val share = Intent(if (streams.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
                 type = mimeTypes.distinct().singleOrNull() ?: "audio/*"
                 if (streams.size == 1) {
@@ -1092,15 +1099,22 @@ class MainActivity : AppCompatActivity() {
     private fun promptConversationAction(conversation: RecordingConversationExport.Conversation) {
         val isWav = conversation.files.all { it.extension.equals("wav", ignoreCase = true) }
         val actions = if (isWav) {
-            arrayOf("Поделиться одним WAV", "Конспект всего разговора", "Сохранённые конспекты", "Удалить аудио разговора")
+            arrayOf("Поделиться одним WAV", "Конспект всего разговора", "Сохранённые конспекты", "Выгрузить ZIP", "Удалить аудио разговора")
         } else {
-            arrayOf("Поделиться аудио", "Удалить аудио разговора")
+            arrayOf("Поделиться аудио", "Выгрузить ZIP", "Удалить аудио разговора")
         }
         AlertDialog.Builder(this)
             .setTitle(conversation.label)
             .setItems(actions) { _, which ->
                 if (which == actions.lastIndex) {
                     confirmDeleteConversationAudio(conversation)
+                } else if (which == actions.lastIndex - 1) {
+                    prepareConversationAudio(
+                        prepare = {
+                            RecordingConversationExport.writeZip(conversation, File(filesDir, "conversation_exports"))
+                        },
+                        onReady = { shareAudioRecordings(listOf(it)) }
+                    )
                 } else {
                     prepareConversationAudio(prepare = { prepareConversationFile(conversation) }) { file ->
                         when (which) {
@@ -1284,7 +1298,7 @@ class MainActivity : AppCompatActivity() {
         val reqId = ++activeConversationExportReqId
         val progressDialog = AlertDialog.Builder(this).apply {
             setTitle("Подготовка разговора")
-            setMessage("Собираю аудио в один файл…")
+            setMessage("Подготавливаю файлы разговора…")
             setCancelable(false)
             setNegativeButton("Отмена") { _, _ ->
                 activeConversationExportReqId++
@@ -1597,8 +1611,11 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun requestAiSummary() {
-        val turns = PocketService.getSessionDialogueTurns().filter {
+    private fun requestAiSummary(
+        sourceTurns: List<DialogueTurn> = PocketService.getSessionDialogueTurns(),
+        savedAt: Long? = null
+    ) {
+        val turns = sourceTurns.filter {
             it.italianText.isNotBlank() || it.russianText.isNotBlank()
         }
         if (turns.isEmpty()) {
@@ -1621,17 +1638,20 @@ class MainActivity : AppCompatActivity() {
                 textSummaryRequestId++
                 textSummaryCall?.cancel()
                 textSummaryCall = null
+                textSummaryDialog = null
             }
             .show()
+        textSummaryDialog = progress
         val dialogue = DialogueHistoryManager.formatDialogueText(turns, includeOriginal = true)
         textSummaryCall = textSummaryApi.requestTextSummary(dialogue, apiKey) { result ->
             runOnUiThread {
                 if (isFinishing || isDestroyed || requestId != textSummaryRequestId) return@runOnUiThread
                 textSummaryCall = null
+                textSummaryDialog = null
                 progress.dismiss()
                 when (result) {
                     is AudioSummaryResult.Success -> {
-                        DialogueHistoryManager.saveSessionSummary(this, result.summaryMarkdown, turns.first().timestamp)
+                        DialogueHistoryManager.saveSessionSummary(this, result.summaryMarkdown, savedAt ?: turns.first().timestamp)
                         showAiSummaryDialog(result.summaryMarkdown, "Текстовый конспект диалога")
                     }
                     is AudioSummaryResult.Error -> AlertDialog.Builder(this)
@@ -2060,6 +2080,10 @@ class MainActivity : AppCompatActivity() {
             else Toast.makeText(this, "Для Soundcore Work нужен доступ к Bluetooth и микрофону", Toast.LENGTH_LONG).show()
             return
         }
+        if (requestCode == 103) {
+            if (checkPermissions(MicSource.SOUNDCORE_D3200)) startBleDiagnostic()
+            return
+        }
         if (requestCode == 101) {
             if (checkPermissions()) {
                 Toast.makeText(this, "Разрешения предоставлены! Нажмите 'ЗАПУСТИТЬ СУФЛЁР'", Toast.LENGTH_SHORT).show()
@@ -2067,6 +2091,34 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Требуются разрешения на запись звука для суфлёра", Toast.LENGTH_LONG).show()
             }
         }
+    }
+
+    private fun startBleDiagnostic() {
+        if (PocketService.isServiceActive || bleDiagnostic != null) {
+            Toast.makeText(this, "Останови текущий сеанс перед диагностикой", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!checkPermissions(MicSource.SOUNDCORE_D3200)) {
+            requestPermissions(MicSource.SOUNDCORE_D3200, 103)
+            return
+        }
+        val log = PocketService.getD3200LogFile(this)
+        val dialog = AlertDialog.Builder(this).setTitle("Диагностика Soundcore BLE")
+            .setMessage("Поиск устройства…")
+            .setPositiveButton("Закрыть", null)
+            .setNeutralButton("Лог") { _, _ -> shareLogFile(soundcore = true) }
+            .show()
+        val input = D3200BleInput(applicationContext, { status ->
+            runOnUiThread { if (dialog.isShowing) dialog.setMessage(status) }
+        }, { false }, {
+            runOnUiThread { bleDiagnostic = null }
+        }, { event ->
+            runCatching { log.appendText("[${java.time.Instant.now()}] $event\n", Charsets.UTF_8) }
+                .onFailure { Log.w("PocketHUD", "Не удалось записать лог BLE", it) }
+        }, diagnosticOnly = true)
+        bleDiagnostic = input
+        dialog.setOnDismissListener { input.stop() }
+        input.start()
     }
 
     private fun createLayout(): View {
@@ -2268,7 +2320,13 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(7), dp(8), dp(7))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { setMicSource(MicSource.SOUNDCORE_D3200) }
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Soundcore Work")
+                    .setItems(arrayOf("Вход Soundcore BLE", "Диагностика BLE")) { _, item ->
+                        if (item == 0) setMicSource(MicSource.SOUNDCORE_D3200) else startBleDiagnostic()
+                    }.show()
+            }
         }
         micSelectorBar.addView(micSoundcoreBtn)
         root.addView(micSelectorBar)
@@ -3286,6 +3344,18 @@ class MainActivity : AppCompatActivity() {
                 }
                 actionsRow.addView(shareBtn)
 
+                val summaryBtn = TextView(this).apply {
+                    text = "Конспект"
+                    textSize = 11f
+                    setTextColor(Palette.Forest)
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    setOnClickListener {
+                        dialog.dismiss()
+                        requestAiSummary(DialogueHistoryManager.loadSessionTurns(session.file), session.timestamp)
+                    }
+                }
+                actionsRow.addView(summaryBtn)
+
                 val deleteBtn = TextView(this).apply {
                     text = "🗑️"
                     textSize = 11f
@@ -3327,9 +3397,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        bleDiagnostic?.stop()
         textSummaryRequestId++
         textSummaryCall?.cancel()
         textSummaryCall = null
+        textSummaryDialog?.dismiss()
+        textSummaryDialog = null
         recordingPlayer?.release()
         recordingPlayer = null
         audioSummaryProgressDialog?.dismiss()
