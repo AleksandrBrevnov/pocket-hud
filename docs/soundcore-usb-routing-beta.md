@@ -1,0 +1,7 @@
+# 1.0.80 USB routing beta
+Base: integrated Codex 1.0.79 (6d844ccb3b157496c0a66a52b73b0c3f165550cf).
+User test Dec 8: iBasso DC Series TYPE_USB_HEADSET (22) appeared in device inventory; AudioTrack initially routed there, then actual route switched to Soundcore SCO, expectedId=null. Soundcore input worked. User reports music kept playing, but audible simultaneous translated speech remains unverified.
+
+Fix: in Soundcore Live HFP mode prefer USB_HEADSET, then USB_DEVICE, then previous BT media options. USB selection remains required during capture recovery and device reconnect; absent USB blocks translated audio instead of switching to speaker/A2DP. Retry preference while wrong route persists every two seconds of incoming audio, keep usage MEDIA, preserve existing private-output gate. USB_DEVICE can include speakers, not guaranteed headphones; use a known private DAC/transmitter. Routing preference is not a guarantee of actual physical audio; test on phone. Other input modes unchanged except common mismatch path explicitly sets zero volume. No BLE changes or new permissions.
+
+Test: disconnect FreeBuds; connect DAC + wired headphones, enable Soundcore calls, start Live Bluetooth mic and enable voice, speak for 20-30 seconds. Verify audible translation, log SOUNDCORE_USB_PREFERRED / SOUNDCORE_USB_ROUTE_RETRY / BT_OUTPUT_ACTUAL and BT_INPUT_ACTUAL. Stop and export log. Do not buy transmitter before actual simultaneous capture/playback is verified.

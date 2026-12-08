@@ -11,8 +11,8 @@ android {
         applicationId = "com.aleksandr.pockethud"
         minSdk = 26
         targetSdk = 34
-        versionCode = 83
-        versionName = "1.0.79-integration"
+        versionCode = 84
+        versionName = "1.0.80-usb-routing-beta"
     }
 
     signingConfigs {

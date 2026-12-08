@@ -1455,6 +1455,8 @@ class PocketService : Service() {
     private var soundcoreRecoveryAttempts = 0
     private var soundcoreRoutingGeneration = 0L
     @Volatile private var soundcoreCaptureOnly = false
+    // Sticky for this Soundcore session, including capture recovery and USB reconnect.
+    @Volatile private var soundcoreUsbRequired = false
     @Volatile private var expectedBluetoothInputId: Int? = null
     @Volatile private var expectedBluetoothOutputId: Int? = null
 
@@ -1477,22 +1479,33 @@ class PocketService : Service() {
         if (!isRunning || !splitBluetoothMedia || forceSpeakerOutput) return
         val track = audioTrack ?: return
         val manager = getSystemService(AudioManager::class.java) ?: return
-        val output = mediaBluetoothOutput(manager)
+        val output = splitMediaOutput(manager)
+        val oldExpected = expectedBluetoothOutputId
         expectedBluetoothOutputId = output?.id
-        if (track.preferredDevice?.id == output?.id) return
+        if (soundcoreUsbRequired &&
+            (output == null || oldExpected != output.id || track.routedDevice?.id != output.id)) {
+            silenceLiveOutput(track)
+        }
+        if (track.preferredDevice?.id == output?.id &&
+            (output == null || track.routedDevice?.id == output.id)) return
         val accepted = track.setPreferredDevice(output)
-        logEvent("SOUNDCORE_OUTPUT_PREFERRED", "device=${describeAudioDevice(output)} accepted=$accepted")
+        logEvent(if (soundcoreUsbRequired) "SOUNDCORE_USB_PREFERRED" else "SOUNDCORE_OUTPUT_PREFERRED",
+            "device=${describeAudioDevice(output)} accepted=$accepted actual=${describeAudioDevice(track.routedDevice)}")
     }
 
     private fun requiresHeadphones(): Boolean = privateOutputRequired || selectedMicSource != MicSource.SMARTPHONE
 
     private fun isPrivateOutput(device: AudioDeviceInfo): Boolean =
-        device.isSink && !isSoundcoreWork(device) && device.type in PRIVATE_AUDIO_OUTPUT_TYPES
+        device.isSink && !isSoundcoreWork(device) &&
+            (device.type in PRIVATE_AUDIO_OUTPUT_TYPES ||
+                (soundcoreCaptureOnly && soundcoreUsbRequired && isUsbAudioOutputType(device.type)))
 
     private fun isLiveTranslationRouteAllowed(track: AudioTrack): Boolean {
         val route = track.routedDevice
         val expected = expectedBluetoothOutputId
         return (!splitBluetoothMedia || expected != null) &&
+            (!soundcoreUsbRequired || (route != null && isUsbAudioOutputType(route.type) &&
+                route.id == expected)) &&
             canWriteLiveTranslation(requiresHeadphones(), expected, route?.id, route?.let(::isPrivateOutput) == true)
     }
 
@@ -1523,6 +1536,16 @@ class PocketService : Service() {
             ?: devices.firstOrNull()
     }
 
+    private fun splitMediaOutput(manager: AudioManager): AudioDeviceInfo? {
+        if (!soundcoreCaptureOnly) return mediaBluetoothOutput(manager)
+        val devices = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter {
+            it.isSink && !isSoundcoreWork(it)
+        }
+        val output = selectSoundcoreMediaOutput(devices, { it.type }, soundcoreUsbRequired)
+        if (output != null && isUsbAudioOutputType(output.type)) soundcoreUsbRequired = true
+        return output
+    }
+
     private fun describeAudioDevice(device: AudioDeviceInfo?): String =
         device?.let { "${it.productName}(type=${it.type},id=${it.id})" } ?: "NONE"
 
@@ -1536,7 +1559,10 @@ class PocketService : Service() {
 
     private fun setupAudioRouting(retryingSoundcore: Boolean = false) {
         soundcoreRoutingGeneration++
-        if (!retryingSoundcore) soundcoreRecoveryAttempts = 0
+        if (!retryingSoundcore) {
+            soundcoreRecoveryAttempts = 0
+            soundcoreUsbRequired = false
+        }
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
 
@@ -1555,7 +1581,7 @@ class PocketService : Service() {
                 val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
                 val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                 val soundcoreInput = inputs.firstOrNull { it.isSource && isSoundcoreDictationInput(it.productName, it.type) }
-                val mediaOutput = mediaBluetoothOutput(audioManager)
+                var mediaOutput = mediaBluetoothOutput(audioManager)
                 expectedBluetoothInputId = soundcoreInput?.id
                 logEvent("BT_ROUTE_INVENTORY", "inputs=${inputs.joinToString { describeAudioDevice(it) }}; outputs=${outputs.joinToString { describeAudioDevice(it) }}")
                 var selectedDeviceName = "DEFAULT_COMMUNICATION"
@@ -1569,6 +1595,7 @@ class PocketService : Service() {
                     val soundcoreSink = bluetoothSinks.firstOrNull { isSoundcoreWork(it) }
                     soundcoreCaptureOnly = selectedEngine == TranslationEngine.LIVE_WEBSOCKET &&
                         (retryingSoundcore || soundcoreInput != null || soundcoreSink != null)
+                    if (soundcoreCaptureOnly) mediaOutput = splitMediaOutput(audioManager)
                     val mediaName = mediaOutput?.productName?.toString()
                     val distinctInput = inputs.any {
                         isBluetoothInput(it) && !it.productName.toString().equals(mediaName, ignoreCase = true)
@@ -1963,7 +1990,7 @@ class PocketService : Service() {
             val preferredOutput = when {
                 forceSpeakerOutput -> audioManager?.let { phoneSpeaker(it) }
                 selectedMicSource != MicSource.BLUETOOTH || splitBluetoothMedia ->
-                    audioManager?.let { mediaBluetoothOutput(it) }
+                    audioManager?.let { splitMediaOutput(it) }
                 else -> null
             }
 
@@ -1972,6 +1999,7 @@ class PocketService : Service() {
                 val accepted = track.setPreferredDevice(preferredOutput)
                 val event = when {
                     forceSpeakerOutput -> "SPEAKER_FALLBACK_PREFERRED"
+                    soundcoreUsbRequired -> "SOUNDCORE_USB_PREFERRED"
                     soundcoreCaptureOnly -> "SOUNDCORE_OUTPUT_PREFERRED"
                     else -> "A2DP_PREFERRED_OUTPUT_SET"
                 }
@@ -2016,6 +2044,7 @@ class PocketService : Service() {
             isPlaybackSpeedBoosted = false
             var lastOutputRoute: String? = null
             var routeMismatchSince = 0L
+            var lastUsbRetryAt: Long? = null
             var lastHealthLogAt = 0L
             val stallWatchdog = PlaybackStallWatchdog()
 
@@ -2082,12 +2111,28 @@ class PocketService : Service() {
                                 }
                             }
                         }
+                        if (soundcoreUsbRequired) {
+                            val retryNow = SystemClock.elapsedRealtime()
+                            if (lastUsbRetryAt == null || retryNow - lastUsbRetryAt!! >= 2000L) {
+                                lastUsbRetryAt = retryNow
+                                mainHandler.post {
+                                    if (isRunning && audioTrack === track && soundcoreUsbRequired) {
+                                        logEvent("SOUNDCORE_USB_ROUTE_RETRY",
+                                            "actual=${describeAudioDevice(track.routedDevice)} expectedId=$expectedBluetoothOutputId")
+                                        updateSoundcoreOutput()
+                                    }
+                                }
+                            }
+                        }
                         if (isAudioMuted || audioTrack !== track) continue
+                        // Only silence is used to activate a still-unconfirmed route.
+                        track.setVolume(0f)
                         track.play()
                         if (writePcmChunk(track, ByteArray(chunk.size)) <= 0) break
                         continue
                     } else {
                         routeMismatchSince = 0L
+                        lastUsbRetryAt = null
                     }
 
                     track.setVolume(1f)
