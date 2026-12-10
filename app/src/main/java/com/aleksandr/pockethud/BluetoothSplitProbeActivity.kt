@@ -245,13 +245,19 @@ class BluetoothSplitProbeActivity : Activity() {
             var goodOutput = 0L
             var goodBoth = 0L
             var priorHead = 0
+            var priorGoodInput = 0L
+            var priorGoodOutput = 0L
+            var stableWindow = true
+            var knownInputs = inputsNow()
+            var knownOutputs = outputsNow()
             var readErrors = 0
             var writeErrors = 0
             while (!cancelled && SystemClock.elapsedRealtime() - started < duration) {
                 val inRoute = record?.routedDevice
                 val outRoute = track?.routedDevice
-                val inputOK = mic != null && inRoute != null && resolve(mic, inputsNow())?.id == inRoute.id && inRoute.type == mic.type
-                val outputOK = output != null && outRoute != null && resolve(output, outputsNow())?.id == outRoute.id && outRoute.type == output.type
+                val inputOK = mic != null && inRoute != null && resolve(mic, knownInputs)?.id == inRoute.id && inRoute.type == mic.type
+                val outputOK = output != null && outRoute != null && resolve(output, knownOutputs)?.id == outRoute.id && outRoute.type == output.type
+                if (record != null && track != null && (!inputOK || !outputOK)) stableWindow = false
                 if (record != null) {
                     val n = record.read(buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
                     if (n > 0) {
@@ -279,12 +285,17 @@ class BluetoothSplitProbeActivity : Activity() {
                 if (now - last >= 1000) {
                     val head = track?.playbackHeadPosition ?: 0
                     val silenced = if (Build.VERSION.SDK_INT >= 29) record?.activeRecordingConfiguration?.isClientSilenced else null
-                    if (inputOK && outputOK && goodInput > 0 && goodOutput > 0 && head != priorHead && silenced != true) goodBoth++
+                    if (stableWindow && inputOK && outputOK && goodInput > priorGoodInput && goodOutput > priorGoodOutput && head != priorHead && silenced == false) goodBoth++
                     line("t=" + (now-started) + " in=" + describe(inRoute) + " out=" + describe(outRoute) +
                         " read=" + read + " verifiedRead=" + goodInput + " written=" + written + " verifiedWrite=" + goodOutput +
                         " headDelta=" + (head-priorHead) + " rms=" + (if (count > 0) sqrt(sum/count).toInt() else 0) + " silenced=" + silenced +
                         " readErrors=" + readErrors + " writeErrors=" + writeErrors)
                     priorHead = head
+                    priorGoodInput = goodInput
+                    priorGoodOutput = goodOutput
+                    stableWindow = true
+                    knownInputs = inputsNow()
+                    knownOutputs = outputsNow()
                     sum = 0.0; count = 0; last = now
                 }
                 SystemClock.sleep(10)
