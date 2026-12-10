@@ -1,0 +1,13 @@
+id	italian	russian_reference	critical_meaning
+01	Non ho detto che non voglio venire, ho detto che non posso venire oggi.	Я не говорил, что не хочу прийти, я сказал, что не могу прийти сегодня.	negation; want vs can; today
+02	Scusa, potresti ripetere un po' più lentamente?	Извини, не мог бы ты повторить немного медленнее?	repeat; slower
+03	Pronto, mi senti? Il pranzo è pronto.	Алло, ты меня слышишь? Обед готов.	greeting vs readiness
+04	Ci vediamo alle diciassette e trenta, non alle sette e trenta.	Увидимся в 17:30, а не в 7:30.	times; negation
+05	Mi sono dimenticato le chiavi, ma non fa niente, torno subito.	Я забыл ключи, но ничего страшного, сейчас вернусь.	forgot keys; no problem; return soon
+06	Guarda, non è che non mi piaccia, è che costa troppo.	Слушай, не то чтобы мне не нравилось, просто это слишком дорого.	contrast; price
+07	Aspetta, avevo detto tredici euro, anzi, trenta euro.	Подожди, я сказал тринадцать евро, точнее тридцать евро.	correction; numbers
+08	Se domani piove, prendiamo l'autobus invece di andare a piedi.	Если завтра будет дождь, поедем на автобусе вместо того, чтобы идти пешком.	condition; transportation
+09	Ci penso io, tu non ti preoccupare.	Я этим займусь, ты не переживай.	idiom; responsibility
+10	Mi sa che abbiamo perso il treno, ma ce n'è un altro tra venti minuti.	Кажется, мы опоздали на поезд, но через двадцать минут будет другой.	uncertainty; twenty minutes
+11	Non ho ancora ricevuto il documento, me lo mandano venerdì.	Я ещё не получил документ, мне его пришлют в пятницу.	not yet; Friday
+12	Senti, can you wait a minute? Torno subito.	Слушай, можешь подождать минуту? Я сейчас вернусь.	code switching; one minute
