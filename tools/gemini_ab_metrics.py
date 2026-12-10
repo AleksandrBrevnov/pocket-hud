@@ -42,7 +42,7 @@ def tokenize(text, reconcile_formats=False):
     text = unicodedata.normalize("NFKC", text).casefold()
     if not reconcile_formats:
         return TOKEN.findall(text)
-    text = re.sub(r"€\s*(\d+)", r"\1 euro", text)
+    text = re.sub(r"€\s*(\d+)|(\d+)\s*€", lambda m: (m[1] or m[2]) + " euro", text)
     tokens = []
     for token in TOKEN.findall(text):
         hours, separator, minutes = token.partition(":")

@@ -11,7 +11,7 @@ class ReplayTests(unittest.TestCase):
     def test_scoring_preserves_repetition_and_distinguishes_numeric_display_from_errors(self):
         score = score_transcript(
             "Non sono le due, sono le tre. Costava tredici euro, anzi trenta euro. No, no.",
-            "Non sono le 2:00, sono le 3:00. Costava €13, anzi €30. No.",
+            "Non sono le 2:00, sono le 3:00. Costava €13, anzi 30€. No.",
         )
         self.assertGreater(score["strict_word_errors"], 1)
         self.assertEqual(score["format_normalized_word_errors"], 1)
