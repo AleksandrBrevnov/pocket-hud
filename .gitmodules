@@ -1,0 +1,3 @@
+[submodule "vendor/truesample"]
+	path = vendor/truesample
+	url = https://github.com/devang-altf4/truesample-player.git

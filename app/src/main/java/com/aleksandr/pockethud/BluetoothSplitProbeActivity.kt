@@ -51,10 +51,10 @@ class BluetoothSplitProbeActivity : Activity() {
             setPadding(24, 24, 24, 24)
         }
         fun label(s: String) { root.addView(TextView(this).apply { text = s }) }
-        label("Bluetooth → Bluetooth: локальный тест. Остановите перевод, подключите микрофон и наушники, уменьшите громкость. Во время записи говорите или постучите по внешнему микрофону. Запомните, слышны ли тихие сигналы до и во время записи.")
+        label("Bluetooth → Bluetooth / USB Standard: локальный тест. Остановите перевод, подключите микрофон и наушники, уменьшите громкость. Во время записи говорите или постучите по внешнему микрофону. Запомните, слышны ли тихие сигналы до и во время записи.")
         label("Микрофон (SCO / LE)")
         micSpinner = Spinner(this).also { root.addView(it) }
-        label("Отдельные наушники (A2DP / LE)")
+        label("Отдельный выход (A2DP / LE / USB Audio)")
         outputSpinner = Spinner(this).also { root.addView(it) }
         label("Способ активации микрофона")
         strategy = Spinner(this).also {
@@ -98,7 +98,7 @@ class BluetoothSplitProbeActivity : Activity() {
     private fun btMic(d: AudioDeviceInfo) = d.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || d.type == AudioDeviceInfo.TYPE_BLE_HEADSET
     private fun btMedia(d: AudioDeviceInfo) = d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || d.type == AudioDeviceInfo.TYPE_BLE_HEADSET
     private fun inputsNow() = manager.getDevices(AudioManager.GET_DEVICES_INPUTS).filter(::btMic)
-    private fun outputsNow() = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter(::btMedia)
+    private fun outputsNow() = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { btMedia(it) || it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_ACCESSORY }
     private fun commNow() = if (Build.VERSION.SDK_INT >= 31) manager.availableCommunicationDevices.filter(::btMic) else emptyList()
     private fun address(d: AudioDeviceInfo): String = if (Build.VERSION.SDK_INT >= 28) d.address else ""
     private fun validAddress(s: String) = s.matches(Regex("[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}")) &&
@@ -116,6 +116,7 @@ class BluetoothSplitProbeActivity : Activity() {
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "SCO"
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "A2DP"
             AudioDeviceInfo.TYPE_BLE_HEADSET -> "LE"
+            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB"
             else -> it.type.toString()
         }
         it.productName.toString() + "[" + type + ",id=" + it.id + "]"
@@ -145,7 +146,7 @@ class BluetoothSplitProbeActivity : Activity() {
         }
         val mic = inputs.getOrNull(micSpinner.selectedItemPosition) ?: return
         val output = outputs.getOrNull(outputSpinner.selectedItemPosition) ?: return
-        if (samePhysical(mic, output)) { report.text = "Выберите два разных физических устройства."; return }
+        if (btMedia(output) && samePhysical(mic, output)) { report.text = "Выберите два разных физических устройства."; return }
         val direct = strategy.selectedItemPosition == 1
         cancelled = false
         running = true

@@ -13,5 +13,5 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "PocketHUD"
-include(":app")
+include(":app", ":usb-probe-driver")
 

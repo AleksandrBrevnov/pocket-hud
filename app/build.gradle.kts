@@ -11,8 +11,8 @@ android {
         applicationId = "com.aleksandr.pockethud"
         minSdk = 26
         targetSdk = 34
-        versionCode = 86
-        versionName = "1.0.82-bt-split-probe"
+        versionCode = 87
+        versionName = "1.0.83-usb-split-probe"
     }
 
     signingConfigs {
@@ -46,6 +46,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":usb-probe-driver"))
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.json:json:20240303")

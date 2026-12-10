@@ -46,6 +46,7 @@
         </activity>
 
         <activity android:name=".BluetoothSplitProbeActivity" android:exported="false" />
+        <activity android:name=".UsbDirectProbeActivity" android:exported="false" />
 
         <service
             android:name=".PocketService"
