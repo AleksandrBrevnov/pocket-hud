@@ -13,6 +13,7 @@ android {
         targetSdk = 34
         versionCode = 88
         versionName = "1.0.84-live-quality"
+        testInstrumentationRunner = "com.aleksandr.pockethud.qa.GeminiWavReplay"
     }
 
     signingConfigs {
