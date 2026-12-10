@@ -175,4 +175,15 @@ class LiveTranslateReferenceTest {
         assertEquals("", LiveTranslateReference.outputText(JSONObject("""{"serverContent":{}}""")))
         assertEquals("", LiveTranslateReference.outputText(JSONObject("""{"serverContent":{"outputTranscription":{}}}""")))
     }
+    @Test
+    fun acceptsFlatInputOnlyAndControlEvents() {
+        for (key in listOf("inputTranscription", "inputAudioTranscription", "interimInputTranscription",
+            "outputTranscription", "modelTurn", "interrupted", "turnComplete", "finished")) {
+            assertTrue(key, LiveTranslateReference.hasContentEvent(JSONObject().put(key, JSONObject())))
+        }
+        assertTrue(LiveTranslateReference.hasContentEvent(JSONObject().put("serverContent", JSONObject())))
+        assertFalse(LiveTranslateReference.hasContentEvent(JSONObject().put("setupComplete", JSONObject())))
+        assertFalse(LiveTranslateReference.hasContentEvent(JSONObject().put("goAway", JSONObject())))
+        assertFalse(LiveTranslateReference.hasContentEvent(JSONObject()))
+    }
 }
