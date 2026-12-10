@@ -54,6 +54,13 @@ object LiveTranslateReference {
         return bytes
     }
 
+    // Accept the documented serverContent envelope and the legacy flat form.
+    fun hasContentEvent(root: JSONObject): Boolean =
+        root.optJSONObject("serverContent") != null ||
+            listOf("outputTranscription", "inputTranscription", "inputAudioTranscription",
+                "interimInputTranscription", "interrupted", "turnComplete", "finished", "modelTurn")
+                .any { root.has(it) }
+
     fun outputText(serverContent: JSONObject): String {
         val direct = serverContent.optJSONObject("outputTranscription")
         if (direct != null) {
