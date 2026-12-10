@@ -45,6 +45,8 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".BluetoothSplitProbeActivity" android:exported="false" />
+
         <service
             android:name=".PocketService"
             android:enabled="true"

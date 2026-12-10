@@ -2380,11 +2380,12 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle("Soundcore Work")
-                    .setItems(arrayOf("Микрофон Bluetooth (Live)", "Вход Soundcore BLE", "Диагностика BLE")) { _, item ->
+                    .setItems(arrayOf("Микрофон Bluetooth (Live)", "Вход Soundcore BLE", "Диагностика BLE", "Тест Bluetooth → Bluetooth")) { _, item ->
                         when (item) {
                             0 -> setMicSource(MicSource.SOUNDCORE_SCO)
                             1 -> setMicSource(MicSource.SOUNDCORE_D3200)
                             2 -> startBleDiagnostic()
+                            3 -> startActivity(android.content.Intent(this@MainActivity, BluetoothSplitProbeActivity::class.java))
                         }
                     }.show()
             }
