@@ -192,6 +192,7 @@ internal class LiveAudioBenchmark private constructor(
             val profile = intent.getStringExtra("profile") ?: "baseline"
             val instruction = when (profile) {
                 "baseline", "minimal" -> null
+                "short" -> LiveTranslateReference.SHORT_TRANSLATION_CONTEXT
                 "custom" -> File(root, "instruction.txt").let {
                     require(it.length() in 1L..8192L) { "invalid_custom_instruction" }
                     it.readText().trim().also { value -> require(value.isNotEmpty()) { "empty_custom_instruction" } }

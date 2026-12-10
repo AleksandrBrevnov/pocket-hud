@@ -54,7 +54,6 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
@@ -154,7 +153,7 @@ data class DialogueTurn(
  * Буферизирует неполные теги на стыках WebSocket чанков (например, "<no " и "speech>{pause}"),
  * гарантируя 100% удаление служебных маркеров из вывода UI и уведомлений часов.
  */
-class StreamingTagCleaner {
+class StreamingTagCleaner(private val preserveWhitespace: Boolean = false) {
     private val buffer = StringBuilder()
     private var inThought = false
 
@@ -244,6 +243,7 @@ class StreamingTagCleaner {
     private fun sanitizeText(str: String): String {
         var s = str.replace("<no speech detected>", "", ignoreCase = true)
         s = s.replace("<no speech>", "", ignoreCase = true)
+        if (preserveWhitespace) return s
         s = s.replace(Regex("""\s+"""), " ")
         return s.trim()
     }
@@ -307,6 +307,11 @@ class PocketService : Service() {
 
     // Флаг готовности WebSocket сессии к приему аудио (защита от отправки до setupComplete)
     private val liveSocketGate = LiveSocketGate<WebSocket>()
+    private val liveStop = LiveSessionStop()
+    @Volatile private var captureSealedForStop = false
+    @Volatile private var drainingInput: LiveAndroidInput? = null
+    @Volatile private var socketHasAudio = false
+    @Volatile private var socketHasOutput = false
     @Volatile private var isSetupComplete = false
         set(value) {
             field = value
@@ -329,7 +334,6 @@ class PocketService : Service() {
 
     // Активная карточка диалога (Single Active Card) и стриминг перевода
     @Volatile private var activeDialogueTurn: DialogueTurn? = null
-    @Volatile private var activeTranslationTurnId: Long? = null
 
     // Очереди и байты для Audio Latency Drift Catch-Up (24 кГц 16-бит mono = 48000 байт/сек)
     private val audioPlaybackChunksEnqueued = AtomicLong(0L)
@@ -346,12 +350,11 @@ class PocketService : Service() {
     private var goAwayRunnable: Runnable? = null
 
     // Потоковые очистители неполных тегов
-    private val inputTagCleaner = StreamingTagCleaner()
-    private val outputTagCleaner = StreamingTagCleaner()
-
-    // Флаг ожидания перевода для зафиксированной входной речи (для детекции TRANSLATION_EMPTY)
-    @Volatile private var hasPendingTranslation = false
-    @Volatile private var currentTurnInputSpeech: String? = null
+    private val inputTagCleaner = StreamingTagCleaner(preserveWhitespace = true)
+    private val outputTagCleaner = StreamingTagCleaner(preserveWhitespace = true)
+    private val liveTranscript = LiveTranscript()
+    private val liveDialogueLines = mutableMapOf<Long, DialogueTurn>()
+    private val rawLiveText = ArrayDeque<String>()
 
     // Потоки
     private var recordThread: Thread? = null
@@ -364,31 +367,19 @@ class PocketService : Service() {
     private var benchmarkPreviousDialogue: BenchmarkDialogueState? = null
 
     // Очереди: захват микрофона и воспроизведение аудио
-    private data class LiveInputChunk(val source: MicSource, val pcm: ByteArray, val capture: LiveAndroidInput?, val sequence: Long, val queuedAtMs: Long)
+    private data class LiveInputChunk(val source: MicSource, val pcm: ByteArray, val capture: LiveAndroidInput?)
 
-    private val audioSendQueue = LinkedBlockingQueue<LiveInputChunk>(60)
-    // Service-lifetime counters. An accepted WebSocket send is not a server ACK.
-    private val livePcmSequence = AtomicLong(0L)
-    private val livePcmOfferedBytes = AtomicLong(0L)
-    private val livePcmOverflowBytes = AtomicLong(0L)
-    private val livePcmClearedBytes = AtomicLong(0L)
-    private val livePcmNotSentBytes = AtomicLong(0L)
-    private val livePcmAcceptedBytes = AtomicLong(0L)
+    private val audioSendQueue = LivePcmQueue<LiveInputChunk>(capacity = 60, maxAgeMs = 4_000L) { it.pcm.size }
     private val livePcmRejectedChunks = AtomicLong(0L)
-    private val livePcmMaxQueueDelayMs = AtomicLong(0L)
 
-    private fun clearLivePcmQueue() {
-        val discarded = ArrayList<LiveInputChunk>()
-        audioSendQueue.drainTo(discarded)
-        for (chunk in discarded) livePcmClearedBytes.addAndGet(chunk.pcm.size.toLong())
+    private fun clearLivePcmQueue() = audioSendQueue.clear()
+
+    private fun livePcmDiagnostics(): String = audioSendQueue.snapshot().let {
+        "captured=${it.captured} socketAccepted=${it.accepted} dropped=${it.dropped} remaining=${it.remaining} " +
+            "offeredBytes=${it.capturedBytes} acceptedBytes=${it.acceptedBytes} overflowBytes=${it.overflowBytes} " +
+            "clearedBytes=${it.clearedBytes} notSentBytes=${it.discardedBytes} remainingBytes=${it.remainingBytes} " +
+            "rejectedChunks=${livePcmRejectedChunks.get()} maxQueueDelayMs=${it.maxQueueDelayMs}"
     }
-
-    private fun livePcmDiagnostics(): String =
-        "offeredBytes=${livePcmOfferedBytes.get()} acceptedBytes=${livePcmAcceptedBytes.get()} " +
-            "overflowBytes=${livePcmOverflowBytes.get()} clearedBytes=${livePcmClearedBytes.get()} " +
-            "notSentBytes=${livePcmNotSentBytes.get()} rejectedChunks=${livePcmRejectedChunks.get()} " +
-            "lastSequence=${livePcmSequence.get()} maxQueueDelayMs=${livePcmMaxQueueDelayMs.get()} " +
-            "queuedChunks=${audioSendQueue.size}"
     @Volatile private var foregroundSource = MicSource.SMARTPHONE
     @Volatile private var d3200Epoch = 0
     private var d3200Attempt = -1
@@ -482,7 +473,6 @@ class PocketService : Service() {
         const val CHANNEL_SUBTITLES_ID = "pocket_hud_subtitles_v2"
         const val NOTIFICATION_ID = 1001
         const val SUBTITLE_NOTIFICATION_ID = 1002
-        const val SIMUL_IDLE_DELAY_MS = 3500L
 
         const val EXTRA_API_KEY = "extra_api_key"
         const val EXTRA_IS_MUTED = "extra_is_muted"
@@ -511,7 +501,7 @@ class PocketService : Service() {
         @Volatile
         var selectedEngine: TranslationEngine = TranslationEngine.CASCADED_REST
             set(value) {
-                if (field == value) return
+                if (field == value || currentInstance?.liveStop?.requested == true) return
                 val allowed = selectedMicSource.resolveEngine(value)
                 if (field == allowed) return
                 field = allowed
@@ -535,7 +525,7 @@ class PocketService : Service() {
         @Volatile
         var selectedMicSource: MicSource = MicSource.SMARTPHONE
             set(value) {
-                if (field == value) return
+                if (field == value || currentInstance?.liveStop?.requested == true) return
                 field = value
                 selectedEngine = value.resolveEngine(selectedEngine)
                 currentInstance?.applyMicSourceChange(value)
@@ -814,12 +804,13 @@ class PocketService : Service() {
                     logD3200("stop_service_intent reason=wearable_action")
                     triggerWearHapticFeedback()
                     logEvent("WEAR_ACTION_STOP_SERVICE")
-                    stopSelf()
+                    requestUserStop()
                     return START_NOT_STICKY
                 }
             }
         }
 
+        if (liveStop.requested) return START_NOT_STICKY
         val apiKey = intent?.getStringExtra(EXTRA_API_KEY) ?: ""
         if (apiKey.isBlank()) {
             if (isRunning) {
@@ -1033,7 +1024,7 @@ class PocketService : Service() {
     fun applyMicSourceChange(newSource: MicSource) {
         if (!isRunning) return
         mainHandler.post {
-            if (!isRunning || selectedMicSource != newSource || foregroundSource == newSource) return@post
+            if (!isRunning || liveStop.requested || selectedMicSource != newSource || foregroundSource == newSource) return@post
             val previous = foregroundSource
             try {
                 promoteForMicSource(buildNotification("Карманный суфлёр активен"), newSource)
@@ -1083,7 +1074,7 @@ class PocketService : Service() {
 
     private fun confirmAndroidInputSelection(source: MicSource) {
         mainHandler.post {
-            if (!isLiveEngineActive() || !source.usesExternalAndroidInput ||
+            if (!isLiveEngineActive() || liveStop.requested || !source.usesExternalAndroidInput ||
                 selectedMicSource != source || foregroundSource != source) return@post
             stopAndroidCapture()
             liveInputDeviceKey = null
@@ -1142,30 +1133,79 @@ class PocketService : Service() {
         d3200Input?.stop()
     }
 
-    private fun stopAndroidCapture() {
+    private fun requestUserStop() {
+        if (liveStop.requested) return
+        if (!isLiveEngineActive()) {
+            stopSelf()
+            return
+        }
+        liveStop.request(SystemClock.elapsedRealtime())
+        logEvent("LIVE_STOP_REQUESTED", livePcmDiagnostics())
+        notifyStatusChanged("🟠 Завершаю перевод последней реплики…")
+        isRotationPending = false
+        goAwayRunnable?.let { mainHandler.removeCallbacks(it) }
+        goAwayRunnable = null
+        mainHandler.removeCallbacks(simulIdleRunnable)
+        stopD3200("user_stop")
+        stopAndroidCapture(keepQueuedPcm = true)
+        synchronized(this) { captureSealedForStop = true }
+        if (sendThread == null) startAudioSender()
+        mainHandler.post(checkLiveStop)
+    }
+
+    private val checkLiveStop = object : Runnable {
+        override fun run() {
+            if (!isRunning || !liveStop.requested) return
+            val drained = isAudioMuted ||
+                liveAudioOutput?.playback?.isDrained { it.playbackHeadPosition } != false
+            val reason = liveStop.completion(SystemClock.elapsedRealtime(), drained)
+            if (reason == null) {
+                mainHandler.postDelayed(this, 40L)
+                return
+            }
+            logEvent("LIVE_STOP_COMPLETE", "reason=$reason ${livePcmDiagnostics()}")
+            liveBenchmark?.note("live_stop_complete", "reason" to reason)
+            finalizeCurrentTurn()
+            flushPendingNotification()
+            stopSelf()
+        }
+    }
+
+    private fun stopAndroidCapture(keepQueuedPcm: Boolean = false) {
         val thread = recordThread
         val input = liveAndroidInput
         val capture = input?.record
         recordThread = null
+        if (keepQueuedPcm) {
+            runCatching { capture?.stop() }.onFailure { Log.w(tag, "Ошибка остановки AudioRecord", it) }
+            awaitCaptureThread(thread)
+        }
         if (input != null) {
             synchronized(input.epoch) {
+                if (keepQueuedPcm) drainingInput = input
                 input.epoch.retire()
                 liveAndroidInput = null
-                clearLivePcmQueue()
+                if (!keepQueuedPcm) clearLivePcmQueue()
             }
             if (input.source.usesExternalAndroidInput) {
                 capture?.removeOnRoutingChangedListener(liveInputRoutingListener)
             }
         }
         thread?.interrupt()
-        runCatching { capture?.stop() }.onFailure { Log.w(tag, "Ошибка остановки AudioRecord", it) }
+        if (!keepQueuedPcm) {
+            runCatching { capture?.stop() }.onFailure { Log.w(tag, "Ошибка остановки AudioRecord", it) }
+            awaitCaptureThread(thread)
+        }
+        releaseHardwareEffects()
+        runCatching { capture?.release() }.onFailure { Log.w(tag, "Ошибка освобождения AudioRecord", it) }
+    }
+
+    private fun awaitCaptureThread(thread: Thread?) {
         try {
             thread?.join(500)
         } catch (error: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        releaseHardwareEffects()
-        runCatching { capture?.release() }.onFailure { Log.w(tag, "Ошибка освобождения AudioRecord", it) }
     }
 
     private fun stopLiveOutput() {
@@ -1256,45 +1296,6 @@ class PocketService : Service() {
         return s.endsWith('.') || s.endsWith('!') || s.endsWith('?')
     }
 
-    private fun isContinuation(text: String): Boolean {
-        val trimmed = text.trimEnd()
-        if (trimmed.isEmpty()) return false
-        val s = trimmed.trimEnd('"', '\'', '»', '«', ')', ']', '}', '”', '’')
-        return s.endsWith(',') || s.endsWith(';') || s.endsWith(':') || s.endsWith('-') || s.endsWith('—')
-    }
-
-    private fun appendWithPunctuationAwareSpace(existing: String, addition: String): String {
-        val trimmedAdd = addition.trim()
-        if (trimmedAdd.isEmpty()) return existing
-        if (existing.isBlank()) return trimmedAdd
-
-        val startsWithPunctuation = trimmedAdd[0] in listOf('.', ',', '!', '?', ';', ':', '…', ')', ']', '}', '»', '"', '\'', '”', '’')
-        val endsWithOpeningQuoteOrBracket = existing.lastOrNull() in listOf('(', '[', '{', '«', '"', '“', '‘')
-
-        return if (existing.endsWith(" ") || startsWithPunctuation || endsWithOpeningQuoteOrBracket) {
-            existing + trimmedAdd
-        } else {
-            "$existing $trimmedAdd"
-        }
-    }
-
-    private fun isPrefixExpansion(longer: String, shorter: String): Boolean {
-        val l = longer.trim()
-        val s = shorter.trim()
-        if (s.isEmpty() || l.isEmpty()) return false
-        if (l.equals(s, ignoreCase = true)) return true
-        if (l.length > s.length && l.startsWith(s, ignoreCase = true)) {
-            val nextChar = l[s.length]
-            if (nextChar.isWhitespace() || nextChar in ",.;:!?'\"-…") return true
-        }
-        val sNorm = s.trimEnd('.', ',', ';', ':', '!', '?', '\'', '"', '-', '…')
-        if (sNorm.isNotEmpty() && l.length > sNorm.length && l.startsWith(sNorm, ignoreCase = true)) {
-            val nextChar = l[sNorm.length]
-            if (nextChar.isWhitespace() || nextChar in ",.;:!?'\"-…") return true
-        }
-        return false
-    }
-
     private fun splitSentences(text: String): List<String> {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return emptyList()
@@ -1364,11 +1365,15 @@ class PocketService : Service() {
 
     fun clearActiveDialogueTurn() {
         activeDialogueTurn = null
+        liveTranscript.seal()
+        liveDialogueLines.clear()
+        inputTagCleaner.reset()
+        outputTagCleaner.reset()
     }
 
     private fun finalizeCurrentTurn() {
         mainHandler.removeCallbacks(simulIdleRunnable)
-        activeTranslationTurnId = null
+        updateLiveDialogue(liveTranscript.seal())
         activeDialogueTurn = null
         synchronized(sessionDialogueTurns) {
             for (i in 0 until sessionDialogueTurns.size) {
@@ -1378,7 +1383,6 @@ class PocketService : Service() {
                     // Idle timer finalization preserves original speech timestamp to prevent zombie resurrection
                     if (turn.russianText.isBlank()) {
                         val origPrompt = turn.italianText.ifBlank { null }
-                            ?: currentTurnInputSpeech
                             ?: if (lastRecognizedInput.isBlank()) "..." else lastRecognizedInput
                         logEvent("TRANSLATION_EMPTY", "ORIG=\"$origPrompt\"")
                         Log.d(tag, "Речь зафиксирована ($origPrompt), но перевод не сгенерирован (TRANSLATION_EMPTY)")
@@ -1387,9 +1391,6 @@ class PocketService : Service() {
                     onDialogueTurnUpdated?.invoke(i, turnCopy, false)
                 }
             }
-            hasPendingTranslation = false
-            currentTurnInputSpeech = null
-
             persistLiveDialogue(archive = true)
         }
 
@@ -1410,220 +1411,69 @@ class PocketService : Service() {
         }
     }
 
-    private fun recordInputSpeech(cleanedInput: String) {
-        Log.d(tag, "Распознана речь (IT/EN): $cleanedInput")
-        logEvent("INPUT_SPEECH:", "\"$cleanedInput\"")
-        appendToSessionBuilder(sessionItalianBuilder, cleanedInput)
-        onInputTextReceived?.invoke(cleanedInput)
-        mainHandler.removeCallbacks(simulIdleRunnable)
-        mainHandler.postDelayed(simulIdleRunnable, SIMUL_IDLE_DELAY_MS)
-
-        // Обновление диалога в режиме Google Translate Conversation (Single Active Card / Speaker Turn):
-        // Речь накапливается в активной карточке, авторская пунктуация сохраняется.
+    private fun updateLiveDialogue(lines: List<LiveTranscript.Line>, translationDelta: String = "") {
+        if (lines.isEmpty()) return
+        val changes = mutableListOf<Triple<Int, DialogueTurn, Boolean>>()
+        var newTranslationLine = false
         synchronized(sessionDialogueTurns) {
-            val now = System.currentTimeMillis()
-
-            // Мягкий перенос карточки (Soft Wrap) происходит только при комфортном объеме текста:
-            // turn.italianText.length >= 200 && isSentenceEnding(turn.italianText) && !isContinuation(turn.italianText)
-            val currentActive = activeDialogueTurn
-            if (currentActive != null && currentActive.italianText.length >= 200 &&
-                isSentenceEnding(currentActive.italianText) && !isContinuation(currentActive.italianText)) {
-                currentActive.isFinalized = true
-                currentActive.lastActivityTime = now
-                val idx = sessionDialogueTurns.indexOf(currentActive)
-                if (idx != -1) {
-                    onDialogueTurnUpdated?.invoke(idx, currentActive.copy(), false)
+            for (line in lines) {
+                val previous = liveDialogueLines[line.id]
+                val isNew = previous == null
+                val turn = previous ?: DialogueTurn().also {
+                    sessionDialogueTurns.add(it)
+                    if (sessionDialogueTurns.size > 200) sessionDialogueTurns.removeAt(0)
+                    liveDialogueLines[line.id] = it
                 }
-                if (activeTranslationTurnId == currentActive.id) {
-                    activeTranslationTurnId = null
-                }
-                activeDialogueTurn = null
-            }
-
-            val lastTurn = activeDialogueTurn
-            if (lastTurn != null) {
-                val currentText = lastTurn.italianText.trim()
-                val inputTrim = cleanedInput.trim()
-                lastTurn.italianText = when {
-                    currentText.isEmpty() -> cleanedInput
-                    isPrefixExpansion(inputTrim, currentText) -> cleanedInput
-                    isPrefixExpansion(currentText, inputTrim) -> lastTurn.italianText
-                    else -> appendWithPunctuationAwareSpace(lastTurn.italianText, cleanedInput)
-                }
-                lastTurn.lastActivityTime = now
-                lastRecognizedInput = lastTurn.italianText
-                currentTurnInputSpeech = lastTurn.italianText
-                hasPendingTranslation = true
-                val idx = sessionDialogueTurns.indexOf(lastTurn)
-                if (idx != -1) {
-                    val turnCopy = lastTurn.copy()
-                    onDialogueTurnUpdated?.invoke(idx, turnCopy, false)
-                }
-            } else {
-                for (i in 0 until sessionDialogueTurns.size) {
-                    val turn = sessionDialogueTurns[i]
-                    if (!turn.isFinalized && turn.russianText.isNotBlank()) {
-                        if (isSentenceEnding(turn.russianText) &&
-                            !isContinuation(turn.russianText) &&
-                            !isContinuation(turn.italianText)) {
-                            turn.isFinalized = true
-                            val prevCopy = turn.copy()
-                            onDialogueTurnUpdated?.invoke(i, prevCopy, false)
-                        }
+                if (turn.russianText.isBlank() && line.translation.isNotBlank()) newTranslationLine = true
+                turn.italianText = line.source
+                turn.russianText = line.translation
+                turn.isFinalized = line.complete
+                turn.lastActivityTime = System.currentTimeMillis()
+                if (line.complete) {
+                    liveDialogueLines.remove(line.id)
+                    if (line.translation.isBlank() && line.source.isNotBlank()) {
+                        logEvent("TRANSLATION_EMPTY", "ORIG=\"${line.source}\"")
                     }
                 }
-                val newTurn = DialogueTurn(
-                    italianText = cleanedInput,
-                    russianText = "",
-                    timestamp = now,
-                    lastActivityTime = now,
-                    isFinalized = false
-                )
-                lastRecognizedInput = cleanedInput
-                currentTurnInputSpeech = cleanedInput
-                hasPendingTranslation = true
-                sessionDialogueTurns.add(newTurn)
-                if (sessionDialogueTurns.size > 200) {
-                    sessionDialogueTurns.removeAt(0)
-                }
-                activeDialogueTurn = newTurn
-                val idx = sessionDialogueTurns.size - 1
-                val turnCopy = newTurn.copy()
-                onDialogueTurnUpdated?.invoke(idx, turnCopy, true)
+                val index = sessionDialogueTurns.indexOf(turn)
+                if (index >= 0) changes.add(Triple(index, turn.copy(), isNew))
             }
-            persistLiveDialogue()
+            replaceLiveSessionText(sessionItalianBuilder, sessionDialogueTurns.map { it.italianText })
+            replaceLiveSessionText(sessionRussianBuilder, sessionDialogueTurns.map { it.russianText })
+        }
+        changes.forEach { (index, turn, isNew) -> onDialogueTurnUpdated?.invoke(index, turn, isNew) }
+        persistLiveDialogue()
+
+        if (translationDelta.isNotBlank()) {
+            lastServerText = translationDelta.trim()
+            serverTextChunksReceived++
+            if (newTranslationLine && recentTranslations.isNotEmpty()) recentTranslations.append(" ")
+            recentTranslations.append(translationDelta)
+            if (recentTranslations.length > 800) recentTranslations.delete(0, recentTranslations.length - 800)
+            val latest = lines.lastOrNull { it.translation.isNotBlank() }?.translation ?: lastServerText
+            scheduleNotificationUpdate(latest, recentTranslations.toString().trim())
         }
     }
 
-    private fun recordTranslationOutput(cleanedText: String) {
-        serverTextChunksReceived++
-        lastServerText = cleanedText
-        hasPendingTranslation = false
-        currentTurnInputSpeech = null
-
-        // Обновление диалога в режиме Google Translate Conversation
-        val currentSentence: String
-        var targetTurnIdx = -1
-        synchronized(sessionDialogueTurns) {
-            var targetTurn: DialogueTurn? = null
-
-            // 1. Если есть активная карточка в процессе стриминга — продолжаем направлять чанки в неё
-            if (activeTranslationTurnId != null) {
-                targetTurn = sessionDialogueTurns.find { it.id == activeTranslationTurnId && !it.isFinalized }
-                if (targetTurn == null) {
-                    activeTranslationTurnId = null
-                }
-            }
-
-            // 2. Если активной карточки нет, ищем подходящую по приоритетам:
-            if (targetTurn == null) {
-                val nowTime = System.currentTimeMillis()
-                // Приоритет 1: Активная карточка речи, которая уже находится в процессе стриминга перевода (перевод ещё не завершен)
-                var targetIdx = sessionDialogueTurns.indexOfFirst {
-                    it.italianText.isNotBlank() && it.russianText.isNotBlank() && !it.isFinalized &&
-                    (!isSentenceEnding(it.russianText) || isContinuation(it.russianText))
-                }
-                // Приоритет 2: Самая ранняя (FIFO) нефинализированная карточка речи, ожидающая перевод
-                if (targetIdx == -1) {
-                    targetIdx = sessionDialogueTurns.indexOfFirst {
-                        it.italianText.isNotBlank() && it.russianText.isBlank() && !it.isFinalized
-                    }
-                }
-                // Приоритет 3: Активная диалоговая карточка (Single Active Card)
-                val curActive = activeDialogueTurn
-                if (targetIdx == -1 && curActive != null && !curActive.isFinalized) {
-                    targetIdx = sessionDialogueTurns.indexOf(curActive)
-                }
-                // Приоритет 4: Любая последняя нефинализированная карточка
-                if (targetIdx == -1) {
-                    targetIdx = sessionDialogueTurns.indexOfLast { !it.isFinalized }
-                }
-
-                if (targetIdx != -1) {
-                    targetTurn = sessionDialogueTurns[targetIdx]
-                }
-            }
-
-            if (targetTurn != null) {
-                val targetIdx = sessionDialogueTurns.indexOf(targetTurn)
-                targetTurnIdx = targetIdx
-
-                // Защита Priority 1: если карточка была финализирована таймером тишины (задержанный перевод),
-                // сохраняем isFinalized = true, предотвращая её захват последующими переводами чужих реплик
-                val wasFinalized = targetTurn.isFinalized
-                if (!wasFinalized) {
-                    targetTurn.isFinalized = false
-                }
-                targetTurn.russianText = appendWithPunctuationAwareSpace(targetTurn.russianText, cleanedText)
-                targetTurn.lastActivityTime = System.currentTimeMillis()
-
-                val isEnding = isSentenceEnding(targetTurn.russianText) && !isContinuation(targetTurn.russianText)
-                if (isEnding) {
-                    activeTranslationTurnId = null
-                    val nextWaitingTurnExists = sessionDialogueTurns.any {
-                        it !== targetTurn && it.italianText.isNotBlank() && it.russianText.isBlank()
-                    }
-                    if (nextWaitingTurnExists && !isContinuation(targetTurn.italianText)) {
-                        targetTurn.isFinalized = true
-                    }
-                } else {
-                    activeTranslationTurnId = targetTurn.id
-                }
-
-                val turnCopy = targetTurn.copy()
-                onDialogueTurnUpdated?.invoke(targetIdx, turnCopy, false)
-                currentSentence = targetTurn.russianText
-            } else {
-                val now = System.currentTimeMillis()
-                val isEnding = isSentenceEnding(cleanedText) && !isContinuation(cleanedText)
-                val newTurn = DialogueTurn(
-                    italianText = "",
-                    russianText = cleanedText,
-                    timestamp = now,
-                    lastActivityTime = now,
-                    isFinalized = false
-                )
-                sessionDialogueTurns.add(newTurn)
-                if (sessionDialogueTurns.size > 200) {
-                    sessionDialogueTurns.removeAt(0)
-                }
-                val idx = sessionDialogueTurns.size - 1
-                targetTurnIdx = idx
-                if (isEnding) {
-                    activeTranslationTurnId = null
-                } else {
-                    activeTranslationTurnId = newTurn.id
-                }
-                val turnCopy = newTurn.copy()
-                onDialogueTurnUpdated?.invoke(idx, turnCopy, true)
-                currentSentence = cleanedText
-            }
+    private fun replaceLiveSessionText(builder: StringBuilder, lines: List<String>) {
+        val text = lines.filter(String::isNotBlank).joinToString("\n").takeLast(MAX_SESSION_BUILDER_LENGTH)
+        synchronized(builder) {
+            builder.setLength(0)
+            builder.append(text)
         }
+    }
 
-        val origPrompt = synchronized(sessionDialogueTurns) {
-            if (targetTurnIdx in sessionDialogueTurns.indices) {
-                sessionDialogueTurns[targetTurnIdx].italianText.ifBlank { null }
-            } else {
-                sessionDialogueTurns.findLast { it.italianText.isNotBlank() }?.italianText?.ifBlank { null }
-            }
-        } ?: if (lastRecognizedInput.isBlank()) "..." else lastRecognizedInput
-        logEvent("TRANSLATION:", "ORIG=\"$origPrompt\" -> RU=\"$lastServerText\"")
-
-        recentTranslations.append(cleanedText).append(" ")
-        if (recentTranslations.length > 800) {
-            val cutIndex = recentTranslations.indexOf(". ", recentTranslations.length - 450)
-            if (cutIndex != -1) {
-                recentTranslations.delete(0, cutIndex + 2)
-            } else {
-                recentTranslations.delete(0, recentTranslations.length - 450)
-            }
+    private fun noteRawLiveText(input: JSONObject?, output: JSONObject?) {
+        if (input == null && output == null) return
+        val raw = JSONObject()
+            .put("elapsedMs", SystemClock.elapsedRealtime())
+            .put("inputTranscription", input)
+            .put("outputTranscription", output)
+            .toString()
+        synchronized(rawLiveText) {
+            if (rawLiveText.size == 120) rawLiveText.removeFirst()
+            rawLiveText.addLast(raw)
         }
-
-        appendToSessionBuilder(sessionRussianBuilder, cleanedText)
-        notifyTextReceived(cleanedText)
-        persistLiveDialogue()
-
-        scheduleNotificationUpdate(currentSentence, recentTranslations.toString().trim())
     }
 
     private fun persistLiveDialogue(archive: Boolean = false) {
@@ -1703,6 +1553,7 @@ class PocketService : Service() {
             outputRecoveryAttempts = 0
             refreshLiveOutputRoute()
         }
+        if (liveStop.requested) return
         val mic = selectedMicSource
         if (foregroundSource != mic || !mic.usesExternalAndroidInput) return
         val inputInventoryChanged = devices.any {
@@ -2239,8 +2090,12 @@ class PocketService : Service() {
             appendLine("Языки распознавания: Live Translate -> RU")
             appendLine("Попыток переподключения: $reconnectAttempts/$maxReconnectAttempts")
             appendLine("--- ОЧЕРЕДИ АУДИО ---")
-            appendLine("Очередь отправки mic (SendQueue): ${audioSendQueue.size} чанков")
+            appendLine("Очередь отправки mic (SendQueue): ${audioSendQueue.snapshot().remaining} чанков")
             appendLine("Live PCM: ${livePcmDiagnostics()}")
+            synchronized(rawLiveText) {
+                if (rawLiveText.isNotEmpty()) appendLine("Gemini transcription fragments (original JSON):")
+                rawLiveText.forEach { appendLine(it) }
+            }
             appendLine("Очередь вывода (PlaybackQueue): ${playback?.pendingChunks ?: 0} чанков ($qBytes байт, ~${"%.2f".format(Locale.US, qBytes / 48000.0)}с)")
             appendLine("--- МИКРОФОН ---")
             appendLine("Текущая громкость: $micPeakAmplitude% (Макс за сессию: $sessionMaxAmplitude%)")
@@ -2358,8 +2213,9 @@ class PocketService : Service() {
         val silence = ByteArray(960)
 
         while (isRunning && liveAudioOutput === output && !Thread.currentThread().isInterrupted) {
+            var currentChunk: LiveOutputPlayback.Chunk? = null
             try {
-                val chunk = playback.poll() ?: continue
+                val chunk = playback.poll()?.also { currentChunk = it } ?: continue
                 val routeCheck = playback.withChunk(chunk) { track ->
                     if (isAudioMuted || !isLiveEngineActive() || liveAudioOutput !== output ||
                         output.selection != selectedLiveOutput || foregroundSource != selectedMicSource) {
@@ -2377,6 +2233,7 @@ class PocketService : Service() {
                         playback.invalidateIfConfirmed()
                         if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
                         val primed = track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
+                        playback.recordPrimingWrite(primed)
                         LiveOutputRouteCheck(route, false, if (primed < 0) "AudioTrack silence write=$primed" else null)
                     }
                 } ?: continue
@@ -2468,6 +2325,8 @@ class PocketService : Service() {
                 Log.e(tag, "Ошибка воспроизведения аудио", error)
                 requestAudioOutputRecovery(output, "exception=${error.javaClass.simpleName}")
                 break
+            } finally {
+                currentChunk?.let(playback::finishChunk)
             }
         }
     }
@@ -2582,7 +2441,7 @@ class PocketService : Service() {
             mainHandler.post { connectWebSocket(apiKey) }
             return
         }
-        if (!isRunning) return
+        if (!isRunning || (liveStop.requested && !audioSendQueue.hasPending(SystemClock.elapsedRealtime()))) return
         if (selectedEngine != TranslationEngine.LIVE_WEBSOCKET) {
             Log.d(TAG, "connectWebSocket skipped: engine is $selectedEngine")
             return
@@ -2604,6 +2463,8 @@ class PocketService : Service() {
         val request = Request.Builder().url(url).build()
 
         val generation = liveSocketGate.begin()
+        socketHasAudio = false
+        socketHasOutput = false
         isSetupComplete = false
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
@@ -2640,11 +2501,13 @@ class PocketService : Service() {
                         return@post
                     }
                     isSetupComplete = false
+                    if (liveStop.requested) {
+                        val fatal = response?.code in setOf(400, 401, 403)
+                        if (fatal) liveStop.connectionLost() else handleConnectionDrop("Socket failed during Stop")
+                        return@post
+                    }
                     setupWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
                     setupWatchdogRunnable = null
-                    hasPendingTranslation = false
-                    currentTurnInputSpeech = null
-                    activeTranslationTurnId = null
                     isRotationPending = false
                     sessionRotationRunnable?.let { mainHandler.removeCallbacks(it) }
                     sessionRotationRunnable = null
@@ -2713,11 +2576,12 @@ class PocketService : Service() {
                     Log.d(tag, "WebSocket закрыт ($code: $reason)")
                     logD3200("gemini_ws_closed code=$code running=$isRunning")
                     isSetupComplete = false
+                    if (liveStop.requested) {
+                        handleConnectionDrop("Socket closed during Stop ($code)")
+                        return@post
+                    }
                     setupWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
                     setupWatchdogRunnable = null
-                    hasPendingTranslation = false
-                    currentTurnInputSpeech = null
-                    activeTranslationTurnId = null
                     isRotationPending = false
                     sessionRotationRunnable?.let { mainHandler.removeCallbacks(it) }
                     sessionRotationRunnable = null
@@ -2739,15 +2603,12 @@ class PocketService : Service() {
                         if (code == 1000) {
                             // Google 10-15 min Session Rotation: DO NOT call stopSelf()!
                             connectionState = "RECONNECTING (Rotation)"
-                            activeTranslationTurnId = null
                             webSocket = null
-                            clearLivePcmQueue()
                             logEvent("SESSION_ROTATION_RECONNECT", "code=$code, reason=$reason")
                             notifyStatusChanged("🔄 Ротация сессии Google (15 мин). Мгновенное возобновление...")
                             val rotationTask = Runnable {
                                 sessionRotationRunnable = null
                                 if (isRunning && activeApiKey.isNotBlank() && selectedEngine == TranslationEngine.LIVE_WEBSOCKET) {
-                                    clearLivePcmQueue()
                                     connectWebSocket(activeApiKey)
                                 }
                             }
@@ -2770,6 +2631,24 @@ class PocketService : Service() {
 
     private fun handleConnectionDrop(reason: String) {
         if (!isRunning) return
+        if (liveStop.requested) {
+            isSetupComplete = false
+            if (liveStop.hasEndedInput || !audioSendQueue.hasPending(SystemClock.elapsedRealtime()) ||
+                activeApiKey.isBlank()) {
+                liveStop.connectionLost()
+            } else if (reconnectRunnable == null) {
+                liveSocketGate.begin()
+                webSocket?.cancel()
+                webSocket = null
+                val task = Runnable {
+                    reconnectRunnable = null
+                    connectWebSocket(activeApiKey)
+                }
+                reconnectRunnable = task
+                mainHandler.postDelayed(task, 250L)
+            }
+            return
+        }
         // Ghost Reconnect Guard: if selected engine is not LIVE_WEBSOCKET, DO NOT call stopSelf()
         if (selectedEngine != TranslationEngine.LIVE_WEBSOCKET) {
             Log.d(TAG, "handleConnectionDrop skipped stopSelf: engine is $selectedEngine ($reason)")
@@ -2787,11 +2666,11 @@ class PocketService : Service() {
             return
         }
         isSetupComplete = false
+        liveSocketGate.begin()
+        webSocket?.cancel()
+        webSocket = null
         setupWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
         setupWatchdogRunnable = null
-        hasPendingTranslation = false
-        currentTurnInputSpeech = null
-        activeTranslationTurnId = null
         isRotationPending = false
         sessionRotationRunnable?.let { mainHandler.removeCallbacks(it) }
         sessionRotationRunnable = null
@@ -2800,7 +2679,6 @@ class PocketService : Service() {
         mainHandler.removeCallbacks(simulIdleRunnable)
         goAwayRunnable?.let { mainHandler.removeCallbacks(it) }
         goAwayRunnable = null
-        clearLivePcmQueue()
         Log.e(tag, "Потеря соединения: $reason")
         logEvent("CONNECTION_DROP", reason)
         triggerFailureHaptic()
@@ -2834,7 +2712,6 @@ class PocketService : Service() {
     }
 
     private fun sendSetup(ws: WebSocket) {
-        clearLivePcmQueue()
         val setupJson = LiveTranslateReference.buildSetup()
         val benchmark = liveBenchmark
         if (benchmark != null && benchmark.profile != "baseline") {
@@ -2884,7 +2761,7 @@ class PocketService : Service() {
             val root = JSONObject(jsonText)
 
             // 1. Сигнал ротации goAway от сервера Google Live
-            if (root.has("goAway")) {
+            if (root.has("goAway") && !liveStop.requested) {
                 val goAwayObj = root.optJSONObject("goAway")
                 val timeLeft = goAwayObj?.optString("timeLeft", "") ?: ""
                 liveBenchmark?.note("go_away", "time_left" to timeLeft)
@@ -2905,14 +2782,14 @@ class PocketService : Service() {
                     }
                 }
 
-                if (activeTranslationTurnId != null || hasPendingTranslation) {
+                if (liveTranscript.hasOpenLine) {
                     val runnable = Runnable { performGracefulClose() }
                     goAwayRunnable = runnable
-                    mainHandler.postDelayed(runnable, 8000L)
+                    mainHandler.postDelayed(runnable, LiveTranslateReference.goAwayDelayMs(timeLeft, 8_000L))
                 } else {
                     val runnable = Runnable { performGracefulClose() }
                     goAwayRunnable = runnable
-                    mainHandler.postDelayed(runnable, 2000L)
+                    mainHandler.postDelayed(runnable, LiveTranslateReference.goAwayDelayMs(timeLeft, 2_000L))
                 }
             }
 
@@ -2950,6 +2827,10 @@ class PocketService : Service() {
 
             // 3.1 Обработка серверных ошибок Google Live
             if (root.has("error")) {
+                if (liveStop.requested) {
+                    handleConnectionDrop("Gemini Live server error")
+                    return
+                }
                 val errObj = root.optJSONObject("error")
                 val code = errObj?.optInt("code", 0) ?: 0
                 liveBenchmark?.note("server_error", "code" to code)
@@ -2990,9 +2871,6 @@ class PocketService : Service() {
             // Мгновенный Barge-in: сбрасываем звук при прерывании
             if (serverContent?.optBoolean("interrupted", false) == true || root.optBoolean("interrupted", false)) {
                 liveBenchmark?.note("interrupted")
-                hasPendingTranslation = false
-                currentTurnInputSpeech = null
-                activeTranslationTurnId = null
                 activeDialogueTurn = null
                 playbackGeneration = output?.let(::resetLivePlayback)
                 mainHandler.removeCallbacks(simulIdleRunnable)
@@ -3022,36 +2900,43 @@ class PocketService : Service() {
                 }
             }
 
-            if (inputText.isNotEmpty()) {
-                liveBenchmark?.note("input_transcription", "text" to inputText, "finished" to inputObj?.optBoolean("finished"))
-                val cleanedInput = inputTagCleaner.clean(inputText)
-                if (cleanedInput.isNotEmpty()) {
-                    recordInputSpeech(cleanedInput)
-                }
-            }
-
-            // 5. Субтитры перевода (outputTranscription)
-            val outputText = LiveTranslateReference.outputText(serverContent ?: root)
-                .ifEmpty { LiveTranslateReference.outputText(root) }
             val outputObj = serverContent?.optJSONObject("outputTranscription")
                 ?: root.optJSONObject("outputTranscription")
-            val isFinished = outputObj?.optBoolean("finished", false) == true ||
-                             serverContent?.optBoolean("finished", false) == true ||
-                             root.optBoolean("finished", false)
-
-            var translationReceived = false
-
+            val outputText = outputObj?.optString("text", "").orEmpty()
+            val sourceFinished = inputObj?.optBoolean("finished") == true
+            val outputFinished = outputObj?.optBoolean("finished") == true
+            val modelTurn = serverContent?.optJSONObject("modelTurn") ?: root.optJSONObject("modelTurn")
+            val turnComplete = serverContent?.optBoolean("turnComplete") == true ||
+                root.optBoolean("turnComplete") || modelTurn?.optBoolean("turnComplete") == true ||
+                serverContent?.optBoolean("finished") == true || root.optBoolean("finished")
+            if (inputText.isNotEmpty() || outputText.isNotEmpty() || sourceFinished || outputFinished) {
+                noteRawLiveText(inputObj, outputObj)
+            }
+            if (inputText.isNotEmpty()) {
+                liveBenchmark?.note("input_transcription", "text" to inputText, "finished" to sourceFinished)
+            }
             if (outputText.isNotEmpty()) {
-                liveBenchmark?.note("output_transcription", "text" to outputText, "finished" to isFinished)
-                val cleanedOutput = cleanServerTags(outputText)
-                if (cleanedOutput.isNotEmpty()) {
-                    recordTranslationOutput(cleanedOutput)
-                    translationReceived = true
-                }
+                liveBenchmark?.note("output_transcription", "text" to outputText, "finished" to outputFinished)
             }
 
-            // 6. Аудио PCM из modelTurn.parts
-            val modelTurn = serverContent?.optJSONObject("modelTurn") ?: root.optJSONObject("modelTurn")
+            // Interim transcription is a revisable preview and is not a final text delta.
+            val interimInput = inputObj != null && (inputObj === serverContent?.optJSONObject("interimInputTranscription") ||
+                inputObj === root.optJSONObject("interimInputTranscription"))
+            val cleanSource = if (interimInput) "" else inputTagCleaner.clean(inputText)
+            val cleanTranslation = cleanServerTags(outputText)
+            if (cleanSource.isNotBlank()) lastRecognizedInput = cleanSource.trim()
+            val updates = liveTranscript.accept(
+                atMs = SystemClock.elapsedRealtime(),
+                source = cleanSource,
+                translation = cleanTranslation,
+                sourceFinished = sourceFinished && !interimInput,
+                translationFinished = outputFinished,
+                turnComplete = turnComplete
+            )
+            updateLiveDialogue(updates, cleanTranslation)
+            val translationReceived = cleanTranslation.isNotBlank()
+            var meaningfulAudio = false
+
             if (modelTurn != null) {
                 val parts = modelTurn.optJSONArray("parts")
                 if (parts != null) {
@@ -3062,17 +2947,14 @@ class PocketService : Service() {
                             val base64Pcm = inlineData.optString("data", "")
                             if (base64Pcm.isNotEmpty()) {
                                 serverAudioChunksReceived++
-                                val benchmark = liveBenchmark
-                                val debugPcm = benchmark?.let {
-                                    Base64.decode(base64Pcm, Base64.DEFAULT).also { pcm ->
-                                        it.receivedAudio(pcm, inlineData.optString("mimeType"), pcm16Peak(pcm))
-                                    }
-                                }
+                                val pcmBytes = Base64.decode(base64Pcm, Base64.DEFAULT)
+                                val peak = pcm16Peak(pcmBytes)
+                                liveBenchmark?.receivedAudio(pcmBytes, inlineData.optString("mimeType"), peak)
+                                meaningfulAudio = meaningfulAudio || peak > 0
+                                if (liveStop.requested && peak == 0) continue
                                 val ticket = playbackGeneration
                                 if (!isAudioMuted && output != null && ticket != null && liveAudioOutput === output) {
-                                    val pcmBytes = debugPcm ?: Base64.decode(base64Pcm, Base64.DEFAULT)
                                     if (output.playback.enqueue(ticket, pcmBytes)) {
-                                        val peak = pcm16Peak(pcmBytes)
                                         audioPlaybackLastPcmPeak = peak
                                         if (peak == 0) audioPlaybackSilentChunks.incrementAndGet()
                                         audioPlaybackChunksEnqueued.incrementAndGet()
@@ -3093,38 +2975,18 @@ class PocketService : Service() {
                 }
             }
 
-            // Управление скользящим таймером бездействия при получении чанков перевода
-            if (translationReceived) {
+            if (updates.isNotEmpty() && !liveStop.requested) {
                 mainHandler.removeCallbacks(simulIdleRunnable)
-                mainHandler.postDelayed(simulIdleRunnable, SIMUL_IDLE_DELAY_MS)
+                mainHandler.postDelayed(simulIdleRunnable, liveTranscript.quietPeriodMs)
             }
 
-            // 7. Проверка завершения хода (turnComplete / finished) и финализация карточки
-            val turnComplete = isFinished ||
-                               serverContent?.optBoolean("turnComplete", false) == true ||
-                               root.optBoolean("turnComplete", false) ||
-                               (modelTurn?.optBoolean("turnComplete", false) == true)
+            val hasOutput = translationReceived || meaningfulAudio
+            socketHasOutput = socketHasOutput || hasOutput
+            if (liveStop.requested && (cleanSource.isNotBlank() || hasOutput || turnComplete || outputFinished)) {
+                liveStop.serverContent(SystemClock.elapsedRealtime(), turnComplete, hasOutput)
+            }
             if (turnComplete) {
                 liveBenchmark?.note("turn_complete")
-                activeTranslationTurnId = null
-                synchronized(sessionDialogueTurns) {
-                    for (i in 0 until sessionDialogueTurns.size) {
-                        val turn = sessionDialogueTurns[i]
-                        // Финализируем ход только если перевод уже получен и грамматически завершен (. ! ?)
-                        // Если русский перевод ещё пуст (в полёте по сети), КАТЕГОРИЧЕСКИ НЕЛЬЗЯ финализировать!
-                        if (!turn.isFinalized && turn.russianText.isNotBlank()) {
-                            val isEnding = isSentenceEnding(turn.russianText) &&
-                                !isContinuation(turn.russianText) &&
-                                !isContinuation(turn.italianText)
-                            if (isEnding) {
-                                turn.isFinalized = true
-                                turn.lastActivityTime = System.currentTimeMillis()
-                                val turnCopy = turn.copy()
-                                onDialogueTurnUpdated?.invoke(i, turnCopy, false)
-                            }
-                        }
-                    }
-                }
                 if (isRotationPending) {
                     Log.d(tag, "Ход завершён, выполняется запланированная ротация goAway...")
                     goAwayRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -3385,7 +3247,7 @@ class PocketService : Service() {
             var signalWatchdog: LiveInputSignalWatchdog? = null
             var inputConfirmed = false
 
-            while (isRunning && liveAndroidInput === input && !input.epoch.retired &&
+            while (isRunning && !liveStop.requested && liveAndroidInput === input && !input.epoch.retired &&
                 !Thread.currentThread().isInterrupted) {
                 try {
                     if (!isLiveEngineActive() || selectedMicSource != source) {
@@ -3395,6 +3257,7 @@ class PocketService : Service() {
                     val externalRead = if (external) readExternalPcm(input, shortBuffer) ?: break else null
                     val read = externalRead?.count ?: record.read(shortBuffer, 0, shortBuffer.size)
                     if (liveAndroidInput !== input || input.epoch.retired || Thread.currentThread().isInterrupted) break
+                    if (read <= 0 && liveStop.requested) break
                     lastAudioReadResult = read
                     if (read > 0) liveBenchmark?.capturedBytes?.addAndGet(2L * read)
                     val now = SystemClock.elapsedRealtime()
@@ -3483,30 +3346,23 @@ class PocketService : Service() {
 
     @Synchronized
     private fun offerLivePcm(mic: MicSource, pcm: ByteArray, capture: LiveAndroidInput? = null): Boolean {
-        if (!isLiveEngineActive() || selectedMicSource != mic ||
+        if ((liveStop.requested && (capture == null || captureSealedForStop)) || pcm.isEmpty() || pcm.size % 2 != 0 ||
+            !isLiveEngineActive() || selectedMicSource != mic ||
             (capture != null && liveAndroidInput !== capture)) {
             livePcmRejectedChunks.incrementAndGet()
             return false
         }
-        val chunk = LiveInputChunk(mic, pcm, capture, livePcmSequence.incrementAndGet(), SystemClock.elapsedRealtime())
-        livePcmOfferedBytes.addAndGet(pcm.size.toLong())
-        if (audioSendQueue.offer(chunk)) return true
-        val dropped = audioSendQueue.poll()
-        if (dropped != null) {
-            livePcmOverflowBytes.addAndGet(dropped.pcm.size.toLong())
-            if (dropped.source == MicSource.SOUNDCORE_D3200) {
-                val count = d3200PcmDropped.incrementAndGet()
-                if (count == 1L || count % 250L == 0L) logD3200("queue_overflow dropped=$count")
-            }
+        val dropped = audioSendQueue.offer(LiveInputChunk(mic, pcm, capture), SystemClock.elapsedRealtime())
+        if (dropped?.value?.source == MicSource.SOUNDCORE_D3200) {
+            val count = d3200PcmDropped.incrementAndGet()
+            if (count == 1L || count % 250L == 0L) logD3200("queue_overflow dropped=$count")
         }
-        val queued = audioSendQueue.offer(chunk)
-        if (!queued) livePcmOverflowBytes.addAndGet(pcm.size.toLong())
-        return queued
+        return true
     }
 
     private fun startRecording() {
         val source = selectedMicSource
-        if (!isLiveEngineActive() || !isSetupComplete || source != foregroundSource) return
+        if (liveStop.requested || !isLiveEngineActive() || !isSetupComplete || source != foregroundSource) return
         val benchmark = liveBenchmark
         if (benchmark?.wav != null) {
             if (sendThread == null) startAudioSender()
@@ -3550,9 +3406,9 @@ class PocketService : Service() {
                     offerLivePcm(source, pcm)
                 }
                 benchmark.note("input_replay_end", "pcm_sha256" to sha256.joinToString("") { "%02x".format(it) })
-                scheduleBenchmark(benchmark, 1000L) {
-                    benchmark.outcome = "observation_elapsed"
-                    stopSelf()
+                scheduleBenchmark(benchmark, 0L) {
+                    benchmark.outcome = "input_replay_complete"
+                    requestUserStop()
                 }
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
@@ -3582,6 +3438,7 @@ class PocketService : Service() {
 
     private fun finishBenchmark(benchmark: LiveAudioBenchmark) {
         val turns = JSONArray()
+        val pcm = audioSendQueue.snapshot()
         synchronized(sessionDialogueTurns) {
             for (turn in sessionDialogueTurns) {
                 turns.put(JSONObject().put("italian", turn.italianText)
@@ -3592,14 +3449,17 @@ class PocketService : Service() {
             JSONObject().put("model", LiveTranslateReference.MODEL_NAME)
                 .put("source_bytes", benchmark.wavInfo?.dataSize ?: JSONObject.NULL)
                 .put("captured_bytes", benchmark.capturedBytes.get())
-                .put("offered_bytes", livePcmOfferedBytes.get())
-                .put("ws_accepted_bytes", livePcmAcceptedBytes.get())
-                .put("overflow_bytes", livePcmOverflowBytes.get())
-                .put("cleared_bytes", livePcmClearedBytes.get())
-                .put("not_sent_bytes", livePcmNotSentBytes.get())
+                .put("offered_bytes", pcm.capturedBytes)
+                .put("ws_accepted_bytes", pcm.acceptedBytes)
+                .put("overflow_bytes", pcm.overflowBytes)
+                .put("cleared_bytes", pcm.clearedBytes)
+                .put("not_sent_bytes", pcm.discardedBytes)
                 .put("rejected_chunks", livePcmRejectedChunks.get())
-                .put("max_queue_delay_ms", livePcmMaxQueueDelayMs.get())
-                .put("queued_chunks", audioSendQueue.size)
+                .put("max_queue_delay_ms", pcm.maxQueueDelayMs)
+                .put("queued_chunks", pcm.remaining)
+                .put("captured_chunks", pcm.captured)
+                .put("ws_accepted_chunks", pcm.accepted)
+                .put("dropped_chunks", pcm.dropped)
                 .put("server_messages", serverMessagesReceived)
                 .put("playback_enqueued_bytes", audioPlaybackBytesEnqueued.get())
                 .put("playback_written_bytes", audioPlaybackBytesWritten.get())
@@ -3717,7 +3577,7 @@ class PocketService : Service() {
     private fun requestLiveInputRecovery(input: LiveAndroidInput, reason: String) {
         val mic = input.source
         synchronized(input.epoch) {
-            if (!isLiveEngineActive() || liveAndroidInput !== input ||
+            if (liveStop.requested || !isLiveEngineActive() || liveAndroidInput !== input ||
                 selectedMicSource != mic || !input.epoch.retire()) return
             clearLivePcmQueue()
         }
@@ -3758,25 +3618,38 @@ class PocketService : Service() {
 
             while (isRunning && !Thread.currentThread().isInterrupted) {
                 try {
-                    // Защита: не отправляем аудио в сокет, пока сервер не прислал setupComplete.
-                    // Удерживаем чанки в audioSendQueue до подтверждения готовности сессии.
+                    val nowMs = SystemClock.elapsedRealtime()
                     if (!isSetupComplete) {
-                        try {
-                            Thread.sleep(40)
-                        } catch (e: InterruptedException) {
+                        if (!audioSendQueue.hasPending(nowMs) && captureSealedForStop) {
+                            if (socketHasAudio) liveStop.connectionLost()
+                            else liveStop.inputEnded(false, nowMs)
                             break
                         }
+                        Thread.sleep(25)
                         continue
                     }
 
-                    val chunk = audioSendQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-
-                    if (chunk.source != selectedMicSource) {
-                        livePcmNotSentBytes.addAndGet(chunk.pcm.size.toLong())
-                        continue
+                    val frame = audioSendQueue.reserve(nowMs)
+                    if (frame == null) {
+                        if (!captureSealedForStop || audioSendQueue.hasPending(SystemClock.elapsedRealtime())) {
+                            Thread.sleep(20)
+                            continue
+                        }
+                        val ended = liveSocketGate.send { ws ->
+                            val hasAudio = socketHasAudio
+                            liveStop.inputEnded(hasAudio, SystemClock.elapsedRealtime(), socketHasOutput)
+                            val sent = !hasAudio || ws.send(LiveTranslateReference.audioStreamEnd())
+                            if (hasAudio) liveBenchmark?.note("audio_stream_end", "socket_accepted" to sent)
+                            sent
+                        }
+                        if (!ended && !liveStop.hasEndedInput) continue
+                        if (!ended) liveStop.connectionLost()
+                        break
                     }
-                    val delay = SystemClock.elapsedRealtime() - chunk.queuedAtMs
-                    livePcmMaxQueueDelayMs.updateAndGet { previous -> maxOf(previous, delay) }
+
+                    val chunk = frame.value
+                    val delay = nowMs - frame.queuedAtMs
+                    var retry = true
                     var acceptedBySocket = false
                     try {
                         val base64Data = Base64.encodeToString(chunk.pcm, Base64.NO_WRAP)
@@ -3789,18 +3662,25 @@ class PocketService : Service() {
                             })
                         }.toString()
                         liveSocketGate.send { ws ->
-                            if (!isLiveEngineActive() || chunk.source != selectedMicSource) return@send false
+                            if (!isLiveEngineActive() || chunk.source != selectedMicSource) {
+                                retry = false
+                                return@send false
+                            }
                             val capture = chunk.capture
-                            val accepted = if (capture == null) {
+                            val accepted = if (capture == null || capture === drainingInput) {
                                 ws.send(payload)
                             } else {
-                                withLiveInputPcm(capture) { ws.send(payload) } ?: return@send false
+                                withLiveInputPcm(capture) { ws.send(payload) }
+                                    ?: if (capture === drainingInput) ws.send(payload) else {
+                                        retry = false
+                                        return@send false
+                                    }
                             }
                             if (accepted) {
+                                socketHasAudio = true
                                 acceptedBySocket = true
-                                livePcmAcceptedBytes.addAndGet(chunk.pcm.size.toLong())
                                 liveBenchmark?.note(
-                                    "ws_accepted", "sequence" to chunk.sequence,
+                                    "ws_accepted", "sequence" to frame.sequence,
                                     "bytes" to chunk.pcm.size, "queue_delay_ms" to delay
                                 )
                                 chunksSent++
@@ -3818,7 +3698,7 @@ class PocketService : Service() {
                             accepted
                         }
                     } finally {
-                        if (!acceptedBySocket) livePcmNotSentBytes.addAndGet(chunk.pcm.size.toLong())
+                        audioSendQueue.settle(frame, acceptedBySocket, retry, SystemClock.elapsedRealtime())
                     }
 
                     val now = System.currentTimeMillis()
@@ -3856,7 +3736,7 @@ class PocketService : Service() {
         if (!isRunning) return
 
         mainHandler.post {
-            if (!isRunning || selectedEngine != newEngine) return@post
+            if (!isRunning || liveStop.requested || selectedEngine != newEngine) return@post
             if (activeEngine == newEngine) {
                 if (newEngine == TranslationEngine.LIVE_WEBSOCKET) startRecording()
                 return@post
@@ -4772,7 +4652,9 @@ class PocketService : Service() {
     override fun onDestroy() {
         val wasRunning = isRunning
         isRunning = false
+        mainHandler.removeCallbacks(checkLiveStop)
         val benchmark = liveBenchmark
+        updateLiveDialogue(liveTranscript.seal())
         if (benchmark != null) mainHandler.removeCallbacksAndMessages(benchmark)
         benchmarkReplayThread?.interrupt()
         stopLiveOutput()
@@ -4825,9 +4707,6 @@ class PocketService : Service() {
 
         inputTagCleaner.reset()
         outputTagCleaner.reset()
-        hasPendingTranslation = false
-        currentTurnInputSpeech = null
-        activeTranslationTurnId = null
         activeDialogueTurn = null
 
         goAwayRunnable?.let { mainHandler.removeCallbacks(it) }

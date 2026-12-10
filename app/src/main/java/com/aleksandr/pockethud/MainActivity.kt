@@ -259,6 +259,10 @@ class MainActivity : AppCompatActivity() {
         updateUi()
 
         toggleBtn.setOnClickListener {
+            if (PocketService.isServiceActive) {
+                startService(Intent(this, PocketService::class.java).setAction(PocketService.ACTION_STOP_SERVICE))
+                return@setOnClickListener
+            }
             val key = apiKeyInput.text.toString().trim()
             if (key.isEmpty()) {
                 apiSettingsContainer.visibility = View.VISIBLE
@@ -274,30 +278,23 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            if (PocketService.isServiceActive) {
-                val intent = Intent(this, PocketService::class.java)
-                stopService(intent)
-                PocketService.isServiceActive = false
-                updateUi()
-            } else {
-                statusBadgeText.text = "🔵 Запуск сервиса..."
-                italianTranscriptText.text = "Слушаю итальянскую и английскую речь..."
-                italianTranscriptText.setTextColor(Palette.Forest)
-                russianTranscriptText.text = "Ожидание перевода..."
-                russianTranscriptText.setTextColor(Palette.Forest)
-                restoreDialogueView()
+            statusBadgeText.text = "🔵 Запуск сервиса..."
+            italianTranscriptText.text = "Слушаю итальянскую и английскую речь..."
+            italianTranscriptText.setTextColor(Palette.Forest)
+            russianTranscriptText.text = "Ожидание перевода..."
+            russianTranscriptText.setTextColor(Palette.Forest)
+            restoreDialogueView()
 
-                val intent = Intent(this, PocketService::class.java).apply {
-                    putExtra(PocketService.EXTRA_API_KEY, key)
-                    putExtra(PocketService.EXTRA_IS_MUTED, PocketService.isAudioMuted)
-                    putExtra(PocketService.EXTRA_MIC_SOURCE, currentMicSource.name)
-                    putExtra(PocketService.EXTRA_TRANSLATION_ENGINE, currentEngine.name)
-                    putExtra(PocketService.EXTRA_REST_MODEL, PocketService.selectedRestModel)
-                }
-                ContextCompat.startForegroundService(this, intent)
-                PocketService.isServiceActive = true
-                updateUi()
+            val intent = Intent(this, PocketService::class.java).apply {
+                putExtra(PocketService.EXTRA_API_KEY, key)
+                putExtra(PocketService.EXTRA_IS_MUTED, PocketService.isAudioMuted)
+                putExtra(PocketService.EXTRA_MIC_SOURCE, currentMicSource.name)
+                putExtra(PocketService.EXTRA_TRANSLATION_ENGINE, currentEngine.name)
+                putExtra(PocketService.EXTRA_REST_MODEL, PocketService.selectedRestModel)
             }
+            ContextCompat.startForegroundService(this, intent)
+            PocketService.isServiceActive = true
+            updateUi()
         }
 
         muteBtn.setOnClickListener {
@@ -2024,6 +2021,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun onDialogueUpdated(turnIndex: Int, turn: DialogueTurn, isNew: Boolean) {
         runOnUiThread {
+            if (PocketService.selectedEngine == TranslationEngine.LIVE_WEBSOCKET) {
+                if (turn.italianText.isNotBlank()) {
+                    italianTranscriptText.text = PocketService.getSessionItalianText()
+                    italianTranscriptText.setTextColor(Palette.Ink)
+                }
+                if (turn.russianText.isNotBlank()) {
+                    russianTranscriptText.text = PocketService.getSessionRussianText()
+                    russianTranscriptText.setTextColor(Palette.Forest)
+                }
+            }
             if (::dialogueEmptyPlaceholder.isInitialized && dialogueEmptyPlaceholder.visibility == View.VISIBLE) {
                 dialogueEmptyPlaceholder.visibility = View.GONE
             }

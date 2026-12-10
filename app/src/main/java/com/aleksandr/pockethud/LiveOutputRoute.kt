@@ -133,6 +133,9 @@ internal class LiveOutputPlayback<T : Any>(
     private var handledRouteChanges = 0L
     private var generation = Generation()
     private var queuedBytes = 0
+    private var inFlight: Chunk? = null
+    private var trackFramesWritten = 0L
+    private var audioEndFrame = 0L
     private var accepting = true
     private var routing = false
     private var released = false
@@ -172,9 +175,25 @@ internal class LiveOutputPlayback<T : Any>(
         return synchronized(this) {
             if (!accepting || routing || chunk.generation !== generation) return@synchronized null
             queuedBytes -= chunk.pcm.size
+            inFlight = chunk
             chunk
         }
     }
+
+    @Synchronized
+    fun finishChunk(chunk: Chunk) {
+        if (inFlight === chunk) inFlight = null
+    }
+
+    @Synchronized
+    fun recordPrimingWrite(bytes: Int) {
+        trackFramesWritten += bytes.coerceAtLeast(0) / 2
+    }
+
+    @Synchronized
+    fun isDrained(playbackHead: (T) -> Int): Boolean =
+        !accepting || (queuedBytes == 0 && inFlight == null &&
+            (audioEndFrame == 0L || ((playbackHead(track).toLong() - audioEndFrame) and 0xffffffffL) < 0x80000000L))
 
     @Synchronized
     fun <R> withTrack(action: (T) -> R): R? = if (accepting) action(track) else null
@@ -204,7 +223,12 @@ internal class LiveOutputPlayback<T : Any>(
             invalidateIfConfirmed()
             return@withChunk null
         }
-        write(currentTrack, chunk.pcm, offset, length)
+        write(currentTrack, chunk.pcm, offset, length).also { bytes ->
+            if (bytes > 0) {
+                trackFramesWritten += bytes / 2
+                audioEndFrame = trackFramesWritten
+            }
+        }
     }
 
     @Synchronized
@@ -218,12 +242,15 @@ internal class LiveOutputPlayback<T : Any>(
         clearQueuedPcm()
         confirmed = false
         muteAndFlush(track)
+        trackFramesWritten = 0L
+        audioEndFrame = 0L
     }
 
     private fun clearQueuedPcm() {
         generation = Generation()
         queue.clear()
         queuedBytes = 0
+        inFlight = null
     }
 
     @Synchronized

@@ -342,11 +342,7 @@ class FloatingWidgetService : Service() {
 
     private fun toggleServiceState() {
         if (PocketService.isServiceActive) {
-            val intent = Intent(this, PocketService::class.java)
-            stopService(intent)
-            PocketService.isServiceActive = false
-            updateUiState(false, "⏹️ Суфлёр остановлен")
-            Toast.makeText(this, "PocketHUD: Суфлёр остановлен", Toast.LENGTH_SHORT).show()
+            startService(Intent(this, PocketService::class.java).setAction(PocketService.ACTION_STOP_SERVICE))
         } else {
             val prefs = getSharedPreferences("pocket_hud_prefs", Context.MODE_PRIVATE)
             val key = prefs.getString("api_key", "") ?: ""

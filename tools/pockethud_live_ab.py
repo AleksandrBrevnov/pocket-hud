@@ -163,7 +163,7 @@ def run(args, pcm):
     (args.out / "host-metrics.json").write_text(json.dumps(playback, indent=2), encoding="utf-8")
     print(json.dumps({key: value for key, value in metrics.items() if key != "dialogue_turns"}, ensure_ascii=False))
     print(f"Evidence: {result}")
-    observation_ok = metrics["status"] == "observation_elapsed" and not metrics["evidence_failed"]
+    observation_ok = metrics["status"] in {"observation_elapsed", "input_replay_complete"} and not metrics["evidence_failed"]
     if args.mode == "wav":
         observation_ok = observation_ok and playback["input_replay_comparable"]
     else:
@@ -182,7 +182,7 @@ def main():
     parser.add_argument("--mic", choices=["SMARTPHONE", "BLUETOOTH", "SOUNDCORE_SCO", "USB_C"], default="SOUNDCORE_SCO")
     parser.add_argument("--effects", choices=["stock", "raw", "ns", "agc", "aec"], default="stock")
     parser.add_argument("--source", choices=["stock", "recognition", "communication", "microphone", "camcorder", "unprocessed"], default="stock")
-    parser.add_argument("--profile", choices=["baseline", "minimal", "custom"], default="baseline")
+    parser.add_argument("--profile", choices=["baseline", "short", "minimal", "custom"], default="baseline")
     parser.add_argument("--instruction", type=Path)
     parser.add_argument("--chunk-ms", choices=[20, 40, 60, 100], type=int, default=100)
     parser.add_argument("--tail-ms", type=int, default=8000)

@@ -6,6 +6,8 @@ import org.json.JSONObject
 object LiveTranslateReference {
     const val MODEL_NAME = "models/gemini-4-live-translate"
     const val TARGET_LANGUAGE_CODE = "ru"
+    const val SHORT_TRANSLATION_CONTEXT =
+        "Переводи разговор на русский, включая фразы на других языках. Сохраняй смысл и поправки говорящего. Выводи только перевод"
 
     private const val TRANSLATION_CONTEXT =
         "Translate conversational Italian and English into Russian, including when the speaker switches languages. " +
@@ -52,6 +54,17 @@ object LiveTranslateReference {
             bytes[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
         }
         return bytes
+    }
+
+    fun audioStreamEnd(): String =
+        JSONObject().put("realtimeInput", JSONObject().put("audioStreamEnd", true)).toString()
+
+    private val durationSeconds = Regex("""[0-9]+(?:\.[0-9]{1,9})?s""")
+
+    fun goAwayDelayMs(timeLeft: String, preferredDelayMs: Long): Long {
+        if (!durationSeconds.matches(timeLeft)) return preferredDelayMs
+        val seconds = timeLeft.dropLast(1).toDoubleOrNull() ?: return preferredDelayMs
+        return (seconds * 1_000 - 150).toLong().coerceIn(0L, preferredDelayMs)
     }
 
     // Accept the documented serverContent envelope and the legacy flat form.

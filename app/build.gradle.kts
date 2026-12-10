@@ -11,8 +11,8 @@ android {
         applicationId = "com.aleksandr.pockethud"
         minSdk = 26
         targetSdk = 34
-        versionCode = 88
-        versionName = "1.0.84-live-quality"
+        versionCode = 89
+        versionName = "1.0.85-live-quality"
         testInstrumentationRunner = "com.aleksandr.pockethud.qa.GeminiWavReplay"
     }
 
