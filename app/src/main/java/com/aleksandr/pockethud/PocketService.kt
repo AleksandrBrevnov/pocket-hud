@@ -356,9 +356,31 @@ class PocketService : Service() {
     private var sendThread: Thread? = null
 
     // Очереди: захват микрофона и воспроизведение аудио
-    private data class LiveInputChunk(val source: MicSource, val pcm: ByteArray, val capture: LiveAndroidInput?)
+    private data class LiveInputChunk(val source: MicSource, val pcm: ByteArray, val capture: LiveAndroidInput?, val sequence: Long, val queuedAtMs: Long)
 
     private val audioSendQueue = LinkedBlockingQueue<LiveInputChunk>(60)
+    // Service-lifetime counters. An accepted WebSocket send is not a server ACK.
+    private val livePcmSequence = AtomicLong(0L)
+    private val livePcmOfferedBytes = AtomicLong(0L)
+    private val livePcmOverflowBytes = AtomicLong(0L)
+    private val livePcmClearedBytes = AtomicLong(0L)
+    private val livePcmNotSentBytes = AtomicLong(0L)
+    private val livePcmAcceptedBytes = AtomicLong(0L)
+    private val livePcmRejectedChunks = AtomicLong(0L)
+    private val livePcmMaxQueueDelayMs = AtomicLong(0L)
+
+    private fun clearLivePcmQueue() {
+        val discarded = ArrayList<LiveInputChunk>()
+        audioSendQueue.drainTo(discarded)
+        for (chunk in discarded) livePcmClearedBytes.addAndGet(chunk.pcm.size.toLong())
+    }
+
+    private fun livePcmDiagnostics(): String =
+        "offeredBytes=${livePcmOfferedBytes.get()} acceptedBytes=${livePcmAcceptedBytes.get()} " +
+            "overflowBytes=${livePcmOverflowBytes.get()} clearedBytes=${livePcmClearedBytes.get()} " +
+            "notSentBytes=${livePcmNotSentBytes.get()} rejectedChunks=${livePcmRejectedChunks.get()} " +
+            "lastSequence=${livePcmSequence.get()} maxQueueDelayMs=${livePcmMaxQueueDelayMs.get()} " +
+            "queuedChunks=${audioSendQueue.size}"
     @Volatile private var foregroundSource = MicSource.SMARTPHONE
     @Volatile private var d3200Epoch = 0
     private var d3200Attempt = -1
@@ -983,7 +1005,7 @@ class PocketService : Service() {
             } else {
                 stopD3200("microphone_source_change")
                 stopAndroidCapture()
-                audioSendQueue.clear()
+                clearLivePcmQueue()
                 if (newSource == MicSource.SOUNDCORE_D3200) stopLiveArchive()
                 stopLiveOutput()
                 setupAudioRouting()
@@ -1078,7 +1100,7 @@ class PocketService : Service() {
             synchronized(input.epoch) {
                 input.epoch.retire()
                 liveAndroidInput = null
-                audioSendQueue.clear()
+                clearLivePcmQueue()
             }
             if (input.source.usesExternalAndroidInput) {
                 capture?.removeOnRoutingChangedListener(liveInputRoutingListener)
@@ -2167,6 +2189,7 @@ class PocketService : Service() {
             appendLine("Попыток переподключения: $reconnectAttempts/$maxReconnectAttempts")
             appendLine("--- ОЧЕРЕДИ АУДИО ---")
             appendLine("Очередь отправки mic (SendQueue): ${audioSendQueue.size} чанков")
+            appendLine("Live PCM: ${livePcmDiagnostics()}")
             appendLine("Очередь вывода (PlaybackQueue): ${playback?.pendingChunks ?: 0} чанков ($qBytes байт, ~${"%.2f".format(Locale.US, qBytes / 48000.0)}с)")
             appendLine("--- МИКРОФОН ---")
             appendLine("Текущая громкость: $micPeakAmplitude% (Макс за сессию: $sessionMaxAmplitude%)")
@@ -2657,13 +2680,13 @@ class PocketService : Service() {
                             connectionState = "RECONNECTING (Rotation)"
                             activeTranslationTurnId = null
                             webSocket = null
-                            audioSendQueue.clear()
+                            clearLivePcmQueue()
                             logEvent("SESSION_ROTATION_RECONNECT", "code=$code, reason=$reason")
                             notifyStatusChanged("🔄 Ротация сессии Google (15 мин). Мгновенное возобновление...")
                             val rotationTask = Runnable {
                                 sessionRotationRunnable = null
                                 if (isRunning && activeApiKey.isNotBlank() && selectedEngine == TranslationEngine.LIVE_WEBSOCKET) {
-                                    audioSendQueue.clear()
+                                    clearLivePcmQueue()
                                     connectWebSocket(activeApiKey)
                                 }
                             }
@@ -2716,7 +2739,7 @@ class PocketService : Service() {
         mainHandler.removeCallbacks(simulIdleRunnable)
         goAwayRunnable?.let { mainHandler.removeCallbacks(it) }
         goAwayRunnable = null
-        audioSendQueue.clear()
+        clearLivePcmQueue()
         Log.e(tag, "Потеря соединения: $reason")
         logEvent("CONNECTION_DROP", reason)
         triggerFailureHaptic()
@@ -2750,7 +2773,7 @@ class PocketService : Service() {
     }
 
     private fun sendSetup(ws: WebSocket) {
-        audioSendQueue.clear()
+        clearLivePcmQueue()
         val setupJson = LiveTranslateReference.buildSetup()
         val enqueued = ws.send(setupJson.toString())
         logEvent("SETUP_SENT", "model=${LiveTranslateReference.MODEL_NAME}, target=${LiveTranslateReference.TARGET_LANGUAGE_CODE}, echoTargetLanguage=false")
@@ -2886,7 +2909,10 @@ class PocketService : Service() {
             }
 
             val serverContent = root.optJSONObject("serverContent")
-            if (serverContent == null && !root.has("outputTranscription") && !root.has("turnComplete") && !root.has("finished")) {
+            if (serverContent == null && !root.has("outputTranscription") &&
+                !root.has("inputTranscription") && !root.has("inputAudioTranscription") &&
+                !root.has("interimInputTranscription") && !root.has("interrupted") &&
+                !root.has("turnComplete") && !root.has("finished") && !root.has("modelTurn")) {
                 return
             }
 
@@ -2907,6 +2933,7 @@ class PocketService : Service() {
                 ?: serverContent?.optJSONObject("interimInputTranscription")
                 ?: root.optJSONObject("inputTranscription")
                 ?: root.optJSONObject("inputAudioTranscription")
+                ?: root.optJSONObject("interimInputTranscription")
             var inputText = inputObj?.optString("text", "") ?: ""
 
             // Fallback на userTurn при наличии
@@ -2932,6 +2959,7 @@ class PocketService : Service() {
 
             // 5. Субтитры перевода (outputTranscription)
             val outputText = LiveTranslateReference.outputText(serverContent ?: root)
+                .ifEmpty { LiveTranslateReference.outputText(root) }
             val outputObj = serverContent?.optJSONObject("outputTranscription")
                 ?: root.optJSONObject("outputTranscription")
             val isFinished = outputObj?.optBoolean("finished", false) == true ||
@@ -2949,7 +2977,7 @@ class PocketService : Service() {
             }
 
             // 6. Аудио PCM из modelTurn.parts
-            val modelTurn = serverContent?.optJSONObject("modelTurn")
+            val modelTurn = serverContent?.optJSONObject("modelTurn") ?: root.optJSONObject("modelTurn")
             if (modelTurn != null) {
                 val parts = modelTurn.optJSONArray("parts")
                 if (parts != null) {
@@ -3321,15 +3349,25 @@ class PocketService : Service() {
 
     @Synchronized
     private fun offerLivePcm(mic: MicSource, pcm: ByteArray, capture: LiveAndroidInput? = null): Boolean {
-        if (!isLiveEngineActive() || selectedMicSource != mic) return false
-        if (capture != null && liveAndroidInput !== capture) return false
-        val chunk = LiveInputChunk(mic, pcm, capture)
-        if (audioSendQueue.offer(chunk)) return true
-        if (audioSendQueue.poll()?.source == MicSource.SOUNDCORE_D3200) {
-            val count = d3200PcmDropped.incrementAndGet()
-            if (count == 1L || count % 250L == 0L) logD3200("queue_overflow dropped=$count")
+        if (!isLiveEngineActive() || selectedMicSource != mic ||
+            (capture != null && liveAndroidInput !== capture)) {
+            livePcmRejectedChunks.incrementAndGet()
+            return false
         }
-        return audioSendQueue.offer(chunk)
+        val chunk = LiveInputChunk(mic, pcm, capture, livePcmSequence.incrementAndGet(), SystemClock.elapsedRealtime())
+        livePcmOfferedBytes.addAndGet(pcm.size.toLong())
+        if (audioSendQueue.offer(chunk)) return true
+        val dropped = audioSendQueue.poll()
+        if (dropped != null) {
+            livePcmOverflowBytes.addAndGet(dropped.pcm.size.toLong())
+            if (dropped.source == MicSource.SOUNDCORE_D3200) {
+                val count = d3200PcmDropped.incrementAndGet()
+                if (count == 1L || count % 250L == 0L) logD3200("queue_overflow dropped=$count")
+            }
+        }
+        val queued = audioSendQueue.offer(chunk)
+        if (!queued) livePcmOverflowBytes.addAndGet(pcm.size.toLong())
+        return queued
     }
 
     private fun startRecording() {
@@ -3438,7 +3476,7 @@ class PocketService : Service() {
         synchronized(input.epoch) {
             if (!isLiveEngineActive() || liveAndroidInput !== input ||
                 selectedMicSource != mic || !input.epoch.retire()) return
-            audioSendQueue.clear()
+            clearLivePcmQueue()
         }
         mainHandler.post {
             if (!isRunning || liveAndroidInput !== input) return@post
@@ -3490,8 +3528,14 @@ class PocketService : Service() {
 
                     val chunk = audioSendQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
 
-                    if (chunk.source != selectedMicSource) continue
-
+                    if (chunk.source != selectedMicSource) {
+                        livePcmNotSentBytes.addAndGet(chunk.pcm.size.toLong())
+                        continue
+                    }
+                    val delay = SystemClock.elapsedRealtime() - chunk.queuedAtMs
+                    livePcmMaxQueueDelayMs.updateAndGet { previous -> maxOf(previous, delay) }
+                    var acceptedBySocket = false
+                    try {
                     val base64Data = Base64.encodeToString(chunk.pcm, Base64.NO_WRAP)
                     val payload = JSONObject().apply {
                         put("realtimeInput", JSONObject().apply {
@@ -3510,6 +3554,8 @@ class PocketService : Service() {
                             withLiveInputPcm(capture) { ws.send(payload) } ?: return@send false
                         }
                         if (accepted) {
+                            acceptedBySocket = true
+                            livePcmAcceptedBytes.addAndGet(chunk.pcm.size.toLong())
                             chunksSent++
                             bytesSent += chunk.pcm.size
                             if (chunk.source == MicSource.SOUNDCORE_D3200) {
@@ -3523,6 +3569,9 @@ class PocketService : Service() {
                             }
                         }
                         accepted
+                    }
+                    } finally {
+                        if (!acceptedBySocket) livePcmNotSentBytes.addAndGet(chunk.pcm.size.toLong())
                     }
 
                     val now = System.currentTimeMillis()
@@ -3540,7 +3589,7 @@ class PocketService : Service() {
                         lastLogStreamEmit = now
                         logEvent(
                             "CHUNK_STREAMING",
-                            "(chunks=$chunksSent, mic_peak=$micPeakAmplitude%)"
+                            "(chunks=$chunksSent, mic_peak=$micPeakAmplitude%) ${livePcmDiagnostics()}"
                         )
                     }
                 } catch (e: InterruptedException) {
@@ -3593,7 +3642,7 @@ class PocketService : Service() {
                 sendThread?.interrupt()
                 sendThread = null
                 stopLiveArchive()
-                audioSendQueue.clear()
+                clearLivePcmQueue()
 
                 // Start Cascaded REST components
                 setupAudioRouting()
@@ -4540,7 +4589,7 @@ class PocketService : Service() {
         isRotationPending = false
         mainHandler.removeCallbacks(simulIdleRunnable)
 
-        audioSendQueue.clear()
+        clearLivePcmQueue()
         sendThread?.interrupt()
         sendThread = null
 
