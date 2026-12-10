@@ -46,8 +46,8 @@ def setup(profile):
     return {"setup": config}
 
 
-def trials(profiles, milliseconds, repeats):
-    cases = [(p, ms) for p in profiles for ms in milliseconds]
+def trials(profiles, milliseconds, repeats, screening=False):
+    cases = [(p, ms) for p in profiles for ms in milliseconds if not screening or p == "baseline" or ms == 100]
     for index in range(repeats):
         shift = index % len(cases)
         for profile, chunk_ms in cases[shift:] + cases[:shift]:
@@ -73,6 +73,21 @@ def payload(chunk):
     }}}
 
 
+def pcm16_parts(content):
+    for part in (content.get("modelTurn") or {}).get("parts", []):
+        inline = part.get("inlineData") or {}
+        mime, *parameters = (p.strip() for p in inline.get("mimeType", "").split(";"))
+        if mime != "audio/pcm" or not inline.get("data"):
+            continue
+        rates = [value for part in parameters for name, _, value in [part.partition("=")] if name == "rate"]
+        if rates and rates != ["24000"]:
+            raise ValueError("Unexpected output sample rate")
+        data = base64.b64decode(inline["data"], validate=True)
+        if len(data) % 2:
+            raise ValueError("Odd PCM byte count")
+        yield data
+
+
 def summarize_events(records, translation_wav):
     stats = dict.fromkeys(("first_audio_s", "last_audio_s"))
     stats.update(dict.fromkeys((
@@ -92,17 +107,7 @@ def summarize_events(records, translation_wav):
             stats["output_transcription_events"] += bool(content.get("outputTranscription"))
             stats["go_away_events"] += "goAway" in event
             stats["session_resumption_events"] += "sessionResumptionUpdate" in event
-            for part in (content.get("modelTurn") or {}).get("parts", []):
-                inline = part.get("inlineData") or {}
-                mime, *parameters = (p.strip() for p in inline.get("mimeType", "").split(";"))
-                if mime != "audio/pcm" or not inline.get("data"):
-                    continue
-                rates = [value for part in parameters for name, _, value in [part.partition("=")] if name == "rate"]
-                if rates and rates != ["24000"]:
-                    raise ValueError("Unexpected output sample rate")
-                data = base64.b64decode(inline["data"], validate=True)
-                if len(data) % 2:
-                    raise ValueError("Odd PCM byte count")
+            for data in pcm16_parts(content):
                 audio.writeframesraw(data)
                 stats["output_bytes"] += len(data)
                 stats["audio_chunks"] += 1
@@ -189,7 +194,12 @@ class DeviceReplay:
     def __enter__(self):
         self.command("shell", "run-as", PACKAGE, "mkdir", "-p", self.folder)
         try:
-            self.write("input.pcm", self.pcm)
+            # Windows adb shell may interpret Ctrl+Z (0x1a) in PCM as EOF.
+            self.command(
+                "shell", "-T", "-e", "none",
+                f"run-as {PACKAGE} sh -c 'base64 -d > {self.folder}/input.pcm'",
+                data=base64.b64encode(self.pcm),
+            )
         except Exception:
             self.__exit__(None, None, None)
             raise
@@ -214,14 +224,18 @@ class DeviceReplay:
             destination = output / name
             destination.write_bytes(self.command("exec-out", "run-as", PACKAGE, "cat", f"{self.folder}/{name}"))
         device_stats = json.loads((output / "device.json").read_text(encoding="utf-8"))
-        if device_stats.get("input_sha256") != stats["input_sha256"]:
+        reported_digest = device_stats.get("input_sha256")
+        if reported_digest is None and device_stats.get("status") == "incomplete":
+            stats["failure"] = device_stats.get("failure", "missing_input_digest")
+            return
+        if reported_digest != stats["input_sha256"]:
             raise RuntimeError("Device input digest does not match")
         stats.update(device_stats)
 
 
 async def run_matrix(args, pcm, key=None, device=None):
     failed = False
-    for repeat, profile, chunk_ms in trials(args.profiles, args.chunks, args.repeats):
+    for repeat, profile, chunk_ms in trials(args.profiles, args.chunks, args.repeats, args.screening):
         folder = args.out / f"{repeat:02d}-{profile}-{chunk_ms}ms"
         folder.mkdir(parents=True, exist_ok=False)
         stats = {
@@ -269,6 +283,7 @@ async def main():
     parser.add_argument("--chunks", nargs="+", type=int, choices=CHUNKS_MS, default=list(CHUNKS_MS))
     parser.add_argument("--tail", type=float, default=8)
     parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--screening", action="store_true", help="Vary one factor at a time from baseline/100 ms")
     parser.add_argument("--adb", type=Path, help="Use the installed GeminiWavReplay test APK with the saved app key")
     parser.add_argument("--serial", help="ADB device serial (only with --adb)")
     args = parser.parse_args()
@@ -276,6 +291,8 @@ async def main():
         parser.error("repeats must be positive and tail must be 0–60 seconds")
     if len(set(args.profiles)) != len(args.profiles) or len(set(args.chunks)) != len(args.chunks):
         parser.error("profile and chunk options must not be repeated")
+    if args.screening and ("baseline" not in args.profiles or 100 not in args.chunks):
+        parser.error("--screening requires baseline and 100 ms")
     key = None if args.adb else os.environ.get("GEMINI_API_KEY")
     if not args.adb and not key:
         parser.error("Set GEMINI_API_KEY locally or use --adb; never commit the key")
