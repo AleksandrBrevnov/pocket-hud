@@ -2909,10 +2909,7 @@ class PocketService : Service() {
             }
 
             val serverContent = root.optJSONObject("serverContent")
-            if (serverContent == null && !root.has("outputTranscription") &&
-                !root.has("inputTranscription") && !root.has("inputAudioTranscription") &&
-                !root.has("interimInputTranscription") && !root.has("interrupted") &&
-                !root.has("turnComplete") && !root.has("finished") && !root.has("modelTurn")) {
+            if (!LiveTranslateReference.hasContentEvent(root)) {
                 return
             }
 
@@ -3536,40 +3533,40 @@ class PocketService : Service() {
                     livePcmMaxQueueDelayMs.updateAndGet { previous -> maxOf(previous, delay) }
                     var acceptedBySocket = false
                     try {
-                    val base64Data = Base64.encodeToString(chunk.pcm, Base64.NO_WRAP)
-                    val payload = JSONObject().apply {
-                        put("realtimeInput", JSONObject().apply {
-                            put("audio", JSONObject().apply {
-                                put("mimeType", "audio/pcm;rate=16000")
-                                put("data", base64Data)
+                        val base64Data = Base64.encodeToString(chunk.pcm, Base64.NO_WRAP)
+                        val payload = JSONObject().apply {
+                            put("realtimeInput", JSONObject().apply {
+                                put("audio", JSONObject().apply {
+                                    put("mimeType", "audio/pcm;rate=16000")
+                                    put("data", base64Data)
+                                })
                             })
-                        })
-                    }.toString()
-                    liveSocketGate.send { ws ->
-                        if (!isLiveEngineActive() || chunk.source != selectedMicSource) return@send false
-                        val capture = chunk.capture
-                        val accepted = if (capture == null) {
-                            ws.send(payload)
-                        } else {
-                            withLiveInputPcm(capture) { ws.send(payload) } ?: return@send false
-                        }
-                        if (accepted) {
-                            acceptedBySocket = true
-                            livePcmAcceptedBytes.addAndGet(chunk.pcm.size.toLong())
-                            chunksSent++
-                            bytesSent += chunk.pcm.size
-                            if (chunk.source == MicSource.SOUNDCORE_D3200) {
-                                val count = d3200PcmSent.incrementAndGet()
-                                if (count == 1L || count % 250L == 0L) logD3200("pcm_sent_to_gemini count=$count")
+                        }.toString()
+                        liveSocketGate.send { ws ->
+                            if (!isLiveEngineActive() || chunk.source != selectedMicSource) return@send false
+                            val capture = chunk.capture
+                            val accepted = if (capture == null) {
+                                ws.send(payload)
+                            } else {
+                                withLiveInputPcm(capture) { ws.send(payload) } ?: return@send false
                             }
-                        } else {
-                            isSetupComplete = false
-                            mainHandler.post {
-                                if (webSocket === ws && isRunning) handleConnectionDrop("Отправка аудио отклонена сокетом")
+                            if (accepted) {
+                                acceptedBySocket = true
+                                livePcmAcceptedBytes.addAndGet(chunk.pcm.size.toLong())
+                                chunksSent++
+                                bytesSent += chunk.pcm.size
+                                if (chunk.source == MicSource.SOUNDCORE_D3200) {
+                                    val count = d3200PcmSent.incrementAndGet()
+                                    if (count == 1L || count % 250L == 0L) logD3200("pcm_sent_to_gemini count=$count")
+                                }
+                            } else {
+                                isSetupComplete = false
+                                mainHandler.post {
+                                    if (webSocket === ws && isRunning) handleConnectionDrop("Отправка аудио отклонена сокетом")
+                                }
                             }
+                            accepted
                         }
-                        accepted
-                    }
                     } finally {
                         if (!acceptedBySocket) livePcmNotSentBytes.addAndGet(chunk.pcm.size.toLong())
                     }
