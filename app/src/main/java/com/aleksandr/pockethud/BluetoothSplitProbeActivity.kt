@@ -73,7 +73,7 @@ class BluetoothSplitProbeActivity : Activity() {
                 clip.setPrimaryClip(ClipData.newPlainText("Bluetooth split probe", report.text))
             }
         })
-        report = TextView(this).apply { textIsSelectable = true; textSize = 12f }
+        report = TextView(this).apply { setTextIsSelectable(true); textSize = 12f }
         root.addView(ScrollView(this).apply { addView(report) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         checkPermissionsAndRefresh()
