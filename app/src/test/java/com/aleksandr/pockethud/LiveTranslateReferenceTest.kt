@@ -1,10 +1,10 @@
 package com.aleksandr.pockethud
 
-import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LiveTranslateReferenceTest {
@@ -15,11 +15,11 @@ class LiveTranslateReferenceTest {
         assertEquals(setOf("setup"), root.keySet())
 
         val setup = root.getJSONObject("setup")
+        assertEquals("models/gemini-4-live-translate", setup.getString("model"))
         assertEquals(
-            setOf("model", "generationConfig", "inputAudioTranscription", "outputAudioTranscription"),
+            setOf("model", "generationConfig", "inputAudioTranscription", "outputAudioTranscription", "systemInstruction"),
             setup.keySet()
         )
-        assertEquals("models/gemini-3.5-live-translate-preview", setup.getString("model"))
 
         val generationConfig = setup.getJSONObject("generationConfig")
         assertEquals(setOf("responseModalities", "translationConfig"), generationConfig.keySet())
@@ -38,17 +38,18 @@ class LiveTranslateReferenceTest {
     }
 
     @Test
-    fun buildSetupExcludesVoiceVadAndSystemInstruction() {
+    fun buildSetupSendsTranslationContextInTextParts() {
         val setup = LiveTranslateReference.buildSetup().getJSONObject("setup")
-        assertFalse("setup must not contain voiceConfig", setup.has("voiceConfig"))
-        assertFalse("setup must not contain speechConfig", setup.has("speechConfig"))
-        assertFalse("setup must not contain realtimeInputConfig", setup.has("realtimeInputConfig"))
-        assertFalse("setup must not contain systemInstruction", setup.has("systemInstruction"))
-        assertFalse("setup must not contain sessionConfig", setup.has("sessionConfig"))
-
-        val generationConfig = setup.getJSONObject("generationConfig")
-        assertFalse("generationConfig must not contain speechConfig", generationConfig.has("speechConfig"))
-        assertFalse("generationConfig must not contain voiceConfig", generationConfig.has("voiceConfig"))
+        val instruction = setup.getJSONObject("systemInstruction")
+        assertEquals(setOf("parts"), instruction.keySet())
+        val parts = instruction.getJSONArray("parts")
+        assertEquals(1, parts.length())
+        val part = parts.getJSONObject(0)
+        assertEquals(setOf("text"), part.keySet())
+        val context = part.getString("text")
+        for (detail in listOf("Russian", "Italian", "English", "pronto", "Алло", "готово", "requests", "negation", "numbers")) {
+            assertTrue("Translation context must cover $detail", context.contains(detail))
+        }
     }
 
     @Test

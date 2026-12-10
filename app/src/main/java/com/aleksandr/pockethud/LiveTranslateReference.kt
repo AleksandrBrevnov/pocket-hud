@@ -4,12 +4,23 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object LiveTranslateReference {
-    const val MODEL_NAME = "models/gemini-3.5-live-translate-preview"
+    const val MODEL_NAME = "models/gemini-4-live-translate"
     const val TARGET_LANGUAGE_CODE = "ru"
+
+    private const val TRANSLATION_CONTEXT =
+        "Translate conversational Italian and English into Russian, including when the speaker switches languages. " +
+            "Preserve complete requests, references to speaking pace, negation, names and numbers. " +
+            "For example, keep the full request to repeat something more slowly. " +
+            "When 'pronto' is a greeting or audio check, translate it as 'Алло?'. " +
+            "When it means readiness, such as 'è pronto', translate the meaning as 'готово' or 'готов' as appropriate."
 
     fun buildSetup(): JSONObject {
         val setup = JSONObject()
         setup.put("model", MODEL_NAME)
+        setup.put(
+            "systemInstruction",
+            JSONObject().put("parts", JSONArray().put(JSONObject().put("text", TRANSLATION_CONTEXT)))
+        )
 
         val translationConfig = JSONObject()
         translationConfig.put("targetLanguageCode", TARGET_LANGUAGE_CODE)

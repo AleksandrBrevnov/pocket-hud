@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -89,6 +90,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var micPhoneBtn: TextView
     private lateinit var micSoundcoreBtn: TextView
     private lateinit var micBluetoothBtn: TextView
+    private lateinit var micUsbBtn: TextView
+    private lateinit var liveOutputBtn: TextView
 
     private lateinit var tabDialogueBtn: TextView
     private lateinit var tabItalianBtn: TextView
@@ -195,6 +198,7 @@ class MainActivity : AppCompatActivity() {
             MicSource.SMARTPHONE
         }
         PocketService.selectedMicSource = currentMicSource
+        PocketService.selectedLiveOutput = LiveOutputSelection.load(this)
         updateMicSourceStyles()
 
         val savedEngineStr = prefs.getString(keyTranslationEngine, TranslationEngine.CASCADED_REST.name) ?: TranslationEngine.CASCADED_REST.name
@@ -451,7 +455,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
         currentMicSource = source
-        PocketService.selectedMicSource = source
+        if (PocketService.selectedMicSource == source && source.usesExternalAndroidInput) {
+            PocketService.confirmLiveMicSelection(source)
+        } else {
+            PocketService.selectedMicSource = source
+        }
         currentEngine = PocketService.selectedEngine
         val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         prefs.edit().putString(keyMicSource, source.name)
@@ -461,22 +469,33 @@ class MainActivity : AppCompatActivity() {
         updateTtsModeButtonUi()
 
         val toastMsg = when (source) {
-            MicSource.SMARTPHONE -> "📱 Включен микрофон смартфона"
-            MicSource.BLUETOOTH -> "🎧 Включен микрофон гарнитуры (Bluetooth SCO)"
+            MicSource.SMARTPHONE -> "📱 Выбран микрофон смартфона"
+            MicSource.BLUETOOTH -> "🎧 Выбран микрофон Bluetooth"
             MicSource.SOUNDCORE_D3200 -> "📡 Soundcore Work · Gemini Live"
+            MicSource.USB_C -> "Выбран микрофон USB-C · Gemini Live"
+            MicSource.SOUNDCORE_SCO -> "Выбран Soundcore Work по Bluetooth · Gemini Live"
         }
         Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
     }
 
     private fun updateMicSourceStyles() {
-        if (!::micPhoneBtn.isInitialized || !::micBluetoothBtn.isInitialized || !::micSoundcoreBtn.isInitialized) return
-        for ((source, button) in listOf(MicSource.SMARTPHONE to micPhoneBtn, MicSource.BLUETOOTH to micBluetoothBtn,
-            MicSource.SOUNDCORE_D3200 to micSoundcoreBtn)) {
-            val active = source == currentMicSource
+        if (!::micUsbBtn.isInitialized) return
+        val sourceButtons = listOf(
+            micPhoneBtn to (currentMicSource == MicSource.SMARTPHONE),
+            micBluetoothBtn to (currentMicSource == MicSource.BLUETOOTH),
+            micSoundcoreBtn to (currentMicSource == MicSource.SOUNDCORE_D3200 || currentMicSource == MicSource.SOUNDCORE_SCO),
+            micUsbBtn to (currentMicSource == MicSource.USB_C)
+        )
+        for ((button, active) in sourceButtons) {
             button.isSelected = active
             button.background = if (active) createRoundedDrawable(Palette.Mint, Palette.MintBorder, 1, 12f)
                 else createRoundedDrawable(0x00000000, cornerRadiusDp = 12f)
             button.setTextColor(if (active) Palette.Forest else Palette.Muted)
+        }
+        micSoundcoreBtn.text = when (currentMicSource) {
+            MicSource.SOUNDCORE_SCO -> "Soundcore Work (BT)"
+            MicSource.SOUNDCORE_D3200 -> "Soundcore Work (BLE)"
+            else -> "Soundcore Work ▾"
         }
     }
 
@@ -503,6 +522,44 @@ class MainActivity : AppCompatActivity() {
             engineCascadedBtn.background = inactiveBg
             engineCascadedBtn.setTextColor(Palette.Muted)
         }
+        updateLiveOutputButton()
+    }
+
+    private fun updateLiveOutputButton() {
+        if (!::liveOutputBtn.isInitialized) return
+        liveOutputBtn.visibility = if (currentEngine == TranslationEngine.LIVE_WEBSOCKET) View.VISIBLE else View.GONE
+        liveOutputBtn.text = "Звук Live: ${PocketService.selectedLiveOutput.route.label} ▾"
+    }
+
+    private fun chooseLiveOutput() {
+        val active = PocketService.selectedLiveOutput
+        val manager = getSystemService(AudioManager::class.java)
+        val devices = manager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty().filter { it.isSink }
+        val options = buildList {
+            add(LiveOutputRoute.AUTOMATIC.label to LiveOutputSelection())
+            for (route in listOf(LiveOutputRoute.BLUETOOTH_MEDIA, LiveOutputRoute.USB)) {
+                val candidates = devices.filter { route.supports(it.type) }
+                for (device in candidates) {
+                    add("${route.label} · ${device.productName}" to LiveOutputSelection(route, device.liveRouteKey()))
+                }
+                if (active.route == route && active.deviceKey != null &&
+                    candidates.none { it.liveRouteKey() == active.deviceKey }) {
+                    add("${route.label} · жду выбранное устройство" to active)
+                }
+                if (candidates.isEmpty()) add(route.label to LiveOutputSelection(route))
+            }
+            add(LiveOutputRoute.SPEAKER.label to LiveOutputSelection(LiveOutputRoute.SPEAKER))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Куда выводить перевод Live")
+            .setSingleChoiceItems(options.map { it.first }.toTypedArray(), options.indexOfFirst { it.second == active }) { dialog, index ->
+                val selection = options[index].second
+                selection.save(this)
+                PocketService.selectedLiveOutput = selection
+                updateLiveOutputButton()
+                dialog.dismiss()
+            }
+            .show()
     }
 
     private fun setTranslationEngine(engine: TranslationEngine) {
@@ -2323,15 +2380,52 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle("Soundcore Work")
-                    .setItems(arrayOf("Вход Soundcore BLE", "Диагностика BLE")) { _, item ->
-                        if (item == 0) setMicSource(MicSource.SOUNDCORE_D3200) else startBleDiagnostic()
+                    .setItems(arrayOf("Микрофон Bluetooth (Live)", "Вход Soundcore BLE", "Диагностика BLE")) { _, item ->
+                        when (item) {
+                            0 -> setMicSource(MicSource.SOUNDCORE_SCO)
+                            1 -> setMicSource(MicSource.SOUNDCORE_D3200)
+                            2 -> startBleDiagnostic()
+                        }
                     }.show()
             }
         }
         micSelectorBar.addView(micSoundcoreBtn)
         root.addView(micSelectorBar)
 
+        val liveAudioBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = createRoundedDrawable(Palette.Paper, Palette.Border, 1, 14f)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(8)) }
+        }
+        micUsbBtn = TextView(this).apply {
+            text = "Микрофон USB-C"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { setMicSource(MicSource.USB_C) }
+        }
+        liveOutputBtn = TextView(this).apply {
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Palette.Forest)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { chooseLiveOutput() }
+        }
+        liveAudioBar.addView(micUsbBtn)
+        liveAudioBar.addView(liveOutputBtn)
+        root.addView(liveAudioBar)
+
         updateMicSourceStyles()
+        updateLiveOutputButton()
 
         // ========================================================
         // 3. Google Translate Языковая панель: Диалог / IT / RU
