@@ -18,6 +18,7 @@ import android.media.AudioRouting
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Bundle
@@ -302,6 +303,7 @@ class PocketService : Service() {
     // Аппаратные эффекты Android DSP
     private var hwAgc: AutomaticGainControl? = null
     private var hwNs: NoiseSuppressor? = null
+    private var benchmarkAec: AcousticEchoCanceler? = null
 
     // Флаг готовности WebSocket сессии к приему аудио (защита от отправки до setupComplete)
     private val liveSocketGate = LiveSocketGate<WebSocket>()
@@ -354,6 +356,8 @@ class PocketService : Service() {
     // Потоки
     private var recordThread: Thread? = null
     private var sendThread: Thread? = null
+    @Volatile private var liveBenchmark: LiveAudioBenchmark? = null
+    private var benchmarkReplayThread: Thread? = null
 
     // Очереди: захват микрофона и воспроизведение аудио
     private data class LiveInputChunk(val source: MicSource, val pcm: ByteArray, val capture: LiveAndroidInput?, val sequence: Long, val queuedAtMs: Long)
@@ -543,6 +547,18 @@ class PocketService : Service() {
 
         internal fun confirmLiveMicSelection(source: MicSource) {
             currentInstance?.confirmAndroidInputSelection(source)
+        }
+
+        internal fun stopLiveBenchmark(runId: String) {
+            val service = currentInstance ?: return
+            val benchmark = service.liveBenchmark ?: return
+            if (benchmark.id != runId) return
+            service.mainHandler.post {
+                if (service.liveBenchmark === benchmark) {
+                    benchmark.outcome = "automation_cancelled"
+                    service.stopSelf()
+                }
+            }
         }
 
         @Volatile
@@ -809,6 +825,19 @@ class PocketService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        val benchmarkRequested = intent?.hasExtra(LiveAudioBenchmark.EXTRA_RUN_ID) == true
+        if (isRunning && (benchmarkRequested || liveBenchmark != null)) return START_NOT_STICKY
+        if (benchmarkRequested && intent != null) {
+            try {
+                liveBenchmark = LiveAudioBenchmark.open(this, intent)
+            } catch (error: Exception) {
+                val id = intent.getStringExtra(LiveAudioBenchmark.EXTRA_RUN_ID)
+                    ?.takeIf(LiveAudioBenchmark::validRunId) ?: "invalid"
+                Log.e(LiveAudioBenchmark.TAG, "LIVE_BENCH_REJECTED id=$id reason=${error.javaClass.simpleName}")
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
 
         val startMuted = intent?.getBooleanExtra(EXTRA_IS_MUTED, isAudioMuted) ?: isAudioMuted
         isAudioMuted = startMuted
@@ -889,6 +918,14 @@ class PocketService : Service() {
 
         isRunning = true
         isServiceActive = true
+        liveBenchmark?.let { benchmark ->
+            scheduleBenchmark(benchmark, 30_000L) {
+                if (!benchmark.started) {
+                    benchmark.outcome = "capture_not_started"
+                    stopSelf()
+                }
+            }
+        }
 
         // Only Live archives its existing PCM stream; no independent microphone recorder.
         foregroundSource = selectedMicSource
@@ -923,6 +960,11 @@ class PocketService : Service() {
 
     @Synchronized
     fun logEvent(event: String, details: String = "") {
+        liveBenchmark?.let { benchmark ->
+            if (event in LiveAudioBenchmark.DIAGNOSTIC_EVENTS) {
+                benchmark.note("diagnostic", "name" to event, "details" to details)
+            }
+        }
         try {
             val timestamp = logDateFormat.format(Date())
             val line = if (details.isBlank()) "[$timestamp] $event\n" else "[$timestamp] $event $details\n"
@@ -2382,6 +2424,15 @@ class PocketService : Service() {
 
                 val now = SystemClock.elapsedRealtime()
                 val playbackHead = playback.withChunk(chunk) { it.playbackHeadPosition } ?: continue
+                liveBenchmark?.let { benchmark ->
+                    val underruns = playback.withChunk(chunk) { it.underrunCount }
+                    benchmark.note(
+                        "playback_write", "bytes" to written, "expected_bytes" to chunk.pcm.size,
+                        "playback_head" to playbackHead, "underruns" to underruns,
+                        "route" to routeDescription, "pending_bytes" to playback.pendingBytes,
+                        "peak" to pcm16Peak(chunk.pcm, written)
+                    )
+                }
                 if (stallWatchdog.onWrite(now, playbackHead, written)) {
                     requestAudioOutputRecovery(
                         output, "playback_head_stalled head=$playbackHead bytesWritten=${audioPlaybackBytesWritten.get()}"
@@ -2505,10 +2556,11 @@ class PocketService : Service() {
         }
     }
 
-    private fun pcm16Peak(bytes: ByteArray): Int {
+    private fun pcm16Peak(bytes: ByteArray, size: Int = bytes.size): Int {
         var peak = 0
         var index = 0
-        while (index + 1 < bytes.size) {
+        val limit = minOf(bytes.size, size)
+        while (index + 1 < limit) {
             val sample = ((bytes[index + 1].toInt() shl 8) or (bytes[index].toInt() and 0xFF)).toShort().toInt()
             peak = maxOf(peak, kotlin.math.abs(sample))
             index += 2
@@ -2775,6 +2827,16 @@ class PocketService : Service() {
     private fun sendSetup(ws: WebSocket) {
         clearLivePcmQueue()
         val setupJson = LiveTranslateReference.buildSetup()
+        val benchmark = liveBenchmark
+        if (benchmark != null && benchmark.profile != "baseline") {
+            val setup = setupJson.getJSONObject("setup")
+            val instruction = benchmark.instruction
+            if (instruction == null) {
+                setup.remove("systemInstruction")
+            } else {
+                setup.put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", instruction))))
+            }
+        }
         val enqueued = ws.send(setupJson.toString())
         logEvent("SETUP_SENT", "model=${LiveTranslateReference.MODEL_NAME}, target=${LiveTranslateReference.TARGET_LANGUAGE_CODE}, echoTargetLanguage=false")
         if (!enqueued) {
@@ -2816,6 +2878,7 @@ class PocketService : Service() {
             if (root.has("goAway")) {
                 val goAwayObj = root.optJSONObject("goAway")
                 val timeLeft = goAwayObj?.optString("timeLeft", "") ?: ""
+                liveBenchmark?.note("go_away", "time_left" to timeLeft)
                 logEvent("SERVER_GO_AWAY", "timeLeft=$timeLeft")
                 Log.w(tag, "Получен сигнал goAway от Google Live (timeLeft=$timeLeft). Планирование чистой ротации...")
                 val currentWs = webSocket
@@ -2857,6 +2920,7 @@ class PocketService : Service() {
                     reconnectAttempts = 0
                 }
                 logEvent("SETUP_COMPLETE", "(model=${LiveTranslateReference.MODEL_NAME}, mic=$activeAudioSource)")
+                liveBenchmark?.note("setup_complete", "generation" to generation)
                 notifyStatusChanged("🟢 Соединение с Gemini Live активно.")
                 updateOngoingNotification(
                     "🟢 Gemini Live подключён",
@@ -2879,6 +2943,7 @@ class PocketService : Service() {
             if (root.has("error")) {
                 val errObj = root.optJSONObject("error")
                 val code = errObj?.optInt("code", 0) ?: 0
+                liveBenchmark?.note("server_error", "code" to code)
                 val msg = errObj?.optString("message", "") ?: errObj?.toString() ?: "Unknown error"
                 val errText = "Ошибка сервера Google Live ($code): $msg"
                 lastError = errText
@@ -2915,6 +2980,7 @@ class PocketService : Service() {
 
             // Мгновенный Barge-in: сбрасываем звук при прерывании
             if (serverContent?.optBoolean("interrupted", false) == true || root.optBoolean("interrupted", false)) {
+                liveBenchmark?.note("interrupted")
                 hasPendingTranslation = false
                 currentTurnInputSpeech = null
                 activeTranslationTurnId = null
@@ -2948,6 +3014,7 @@ class PocketService : Service() {
             }
 
             if (inputText.isNotEmpty()) {
+                liveBenchmark?.note("input_transcription", "text" to inputText, "finished" to inputObj?.optBoolean("finished"))
                 val cleanedInput = inputTagCleaner.clean(inputText)
                 if (cleanedInput.isNotEmpty()) {
                     recordInputSpeech(cleanedInput)
@@ -2966,6 +3033,7 @@ class PocketService : Service() {
             var translationReceived = false
 
             if (outputText.isNotEmpty()) {
+                liveBenchmark?.note("output_transcription", "text" to outputText, "finished" to isFinished)
                 val cleanedOutput = cleanServerTags(outputText)
                 if (cleanedOutput.isNotEmpty()) {
                     recordTranslationOutput(cleanedOutput)
@@ -2985,9 +3053,15 @@ class PocketService : Service() {
                             val base64Pcm = inlineData.optString("data", "")
                             if (base64Pcm.isNotEmpty()) {
                                 serverAudioChunksReceived++
+                                val benchmark = liveBenchmark
+                                val debugPcm = benchmark?.let {
+                                    Base64.decode(base64Pcm, Base64.DEFAULT).also { pcm ->
+                                        it.receivedAudio(pcm, inlineData.optString("mimeType"), pcm16Peak(pcm))
+                                    }
+                                }
                                 val ticket = playbackGeneration
                                 if (!isAudioMuted && output != null && ticket != null && liveAudioOutput === output) {
-                                    val pcmBytes = Base64.decode(base64Pcm, Base64.DEFAULT)
+                                    val pcmBytes = debugPcm ?: Base64.decode(base64Pcm, Base64.DEFAULT)
                                     if (output.playback.enqueue(ticket, pcmBytes)) {
                                         val peak = pcm16Peak(pcmBytes)
                                         audioPlaybackLastPcmPeak = peak
@@ -3022,6 +3096,7 @@ class PocketService : Service() {
                                root.optBoolean("turnComplete", false) ||
                                (modelTurn?.optBoolean("turnComplete", false) == true)
             if (turnComplete) {
+                liveBenchmark?.note("turn_complete")
                 activeTranslationTurnId = null
                 synchronized(sessionDialogueTurns) {
                     for (i in 0 until sessionDialogueTurns.size) {
@@ -3103,7 +3178,33 @@ class PocketService : Service() {
         }
     }
 
+    private fun attachBenchmarkEffect(benchmark: LiveAudioBenchmark, sessionId: Int) {
+        releaseHardwareEffects()
+        val mode = benchmark.effects
+        val effect = try {
+            when (mode) {
+                "ns" -> NoiseSuppressor.create(sessionId).also { hwNs = it }
+                "agc" -> AutomaticGainControl.create(sessionId).also { hwAgc = it }
+                "aec" -> AcousticEchoCanceler.create(sessionId).also { benchmarkAec = it }
+                else -> null
+            }
+        } catch (_: RuntimeException) {
+            null
+        }
+        val enabled = try {
+            effect != null && effect.setEnabled(true) == android.media.audiofx.AudioEffect.SUCCESS && effect.enabled
+        } catch (_: RuntimeException) {
+            false
+        }
+        benchmark.note("capture_effects", "mode" to mode, "available" to (effect != null), "enabled" to enabled)
+    }
+
     private fun releaseHardwareEffects() {
+        try {
+            benchmarkAec?.release()
+        } catch (_: RuntimeException) {
+        }
+        benchmarkAec = null
         try {
             hwAgc?.release()
         } catch (e: Exception) {}
@@ -3141,7 +3242,15 @@ class PocketService : Service() {
             )
         }
 
-        for ((source, name) in sources) {
+        val benchmark = liveBenchmark
+        val sourceOverride = benchmark?.audioSource
+        if (sourceOverride == MediaRecorder.AudioSource.UNPROCESSED &&
+            getSystemService(AudioManager::class.java)?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) != "true") {
+            benchmark?.note("capture_source_unavailable", "source" to sourceOverride)
+            return Pair(null, "UNPROCESSED_UNAVAILABLE")
+        }
+        val candidates = if (sourceOverride == null) sources else listOf(Pair(sourceOverride, "benchmark_$sourceOverride"))
+        for ((source, name) in candidates) {
             try {
                 val record = AudioRecord(
                     source,
@@ -3161,7 +3270,20 @@ class PocketService : Service() {
                         }
                     }
                     val skipNs = (source == MediaRecorder.AudioSource.VOICE_RECOGNITION)
-                    attachHardwareEffects(record.audioSessionId, skipNoiseSuppressor = skipNs)
+                    if (benchmark != null && benchmark.effects != "stock") {
+                        attachBenchmarkEffect(benchmark, record.audioSessionId)
+                    } else {
+                        attachHardwareEffects(record.audioSessionId, skipNoiseSuppressor = skipNs)
+                        benchmark?.note(
+                            "capture_effects", "mode" to "stock", "agc" to (hwAgc?.enabled == true),
+                            "ns" to (hwNs?.enabled == true)
+                        )
+                    }
+                    benchmark?.note(
+                        "capture_source", "requested_source" to source, "audio_source" to record.audioSource,
+                        "sample_rate" to record.sampleRate,
+                        "channel_count" to record.channelCount
+                    )
                     return Pair(record, name)
                 } else {
                     record.release()
@@ -3179,7 +3301,8 @@ class PocketService : Service() {
             archiveSegment++
             val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val id = "${timestamp}_${archiveSegment}_${java.util.UUID.randomUUID().toString().take(8)}"
-            liveArchive = PcmArchive(AudioRecordingManager.getRecordsDir(this), id, singleRecording = true, onFailure = { reason ->
+            val directory = liveBenchmark?.directory ?: AudioRecordingManager.getRecordsDir(this)
+            liveArchive = PcmArchive(directory, id, singleRecording = true, onFailure = { reason ->
                 mainHandler.post {
                     logEvent("PCM_ARCHIVE_ERROR", reason)
                     notifyStatusChanged("⚠️ Запись аудио неполная: $reason")
@@ -3197,6 +3320,10 @@ class PocketService : Service() {
         liveArchive = null
         val finalized = archive.close()
         logEvent("PCM_ARCHIVE_STOP", "finalized=$finalized, bytes=${archive.bytesWritten}, file=${archive.currentFile?.absolutePath}, error=${archive.failure}")
+        liveBenchmark?.note(
+            "capture_archive", "finalized" to finalized, "bytes" to archive.bytesWritten,
+            "file" to archive.currentFile?.name, "error" to archive.failure
+        )
     }
 
     private data class ExternalInputRead(
@@ -3260,6 +3387,7 @@ class PocketService : Service() {
                     val read = externalRead?.count ?: record.read(shortBuffer, 0, shortBuffer.size)
                     if (liveAndroidInput !== input || input.epoch.retired || Thread.currentThread().isInterrupted) break
                     lastAudioReadResult = read
+                    if (read > 0) liveBenchmark?.capturedBytes?.addAndGet(2L * read)
                     val now = SystemClock.elapsedRealtime()
                     if (externalRead != null) {
                         val description = describeAudioDevice(externalRead.route)
@@ -3370,6 +3498,12 @@ class PocketService : Service() {
     private fun startRecording() {
         val source = selectedMicSource
         if (!isLiveEngineActive() || !isSetupComplete || source != foregroundSource) return
+        val benchmark = liveBenchmark
+        if (benchmark?.wav != null) {
+            if (sendThread == null) startAudioSender()
+            if (!benchmark.started) startBenchmarkWav(benchmark, source)
+            return
+        }
         if (source == MicSource.SOUNDCORE_D3200) {
             startD3200()
         } else if (audioRecord?.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
@@ -3378,6 +3512,93 @@ class PocketService : Service() {
             if (!startAndroidInput()) return
         }
         if (sendThread == null) startAudioSender()
+        if (benchmark != null && !benchmark.started) startBenchmarkMicrophone(benchmark)
+    }
+
+    private fun scheduleBenchmark(benchmark: LiveAudioBenchmark, delayMs: Long, callback: () -> Unit) {
+        mainHandler.postAtTime({
+            if (isRunning && liveBenchmark === benchmark) callback()
+        }, benchmark, SystemClock.uptimeMillis() + delayMs)
+    }
+
+    private fun startBenchmarkWav(benchmark: LiveAudioBenchmark, source: MicSource) {
+        val wav = checkNotNull(benchmark.wav)
+        val info = checkNotNull(benchmark.wavInfo)
+        benchmark.started = true
+        activeAudioSource = "DEBUG_WAV"
+        startLiveArchive()
+        Log.i(LiveAudioBenchmark.TAG, "LIVE_BENCH_READY id=${benchmark.id} mode=wav")
+        benchmarkReplayThread = Thread({
+            try {
+                benchmark.note("input_begin", "bytes" to info.dataSize, "sample_rate" to info.sampleRate)
+                val sha256 = LiveBenchmarkReplay.send(
+                    wav, info, benchmark.chunkMs, benchmark.tailMs,
+                    SystemClock::elapsedRealtimeNanos, TimeUnit.NANOSECONDS::sleep
+                ) { pcm ->
+                    if (!isLiveEngineActive() || Thread.currentThread().isInterrupted) throw InterruptedException()
+                    benchmark.capturedBytes.addAndGet(pcm.size.toLong())
+                    liveArchive?.offer(pcm)
+                    offerLivePcm(source, pcm)
+                }
+                benchmark.note("input_replay_end", "pcm_sha256" to sha256.joinToString("") { "%02x".format(it) })
+                scheduleBenchmark(benchmark, 1000L) {
+                    benchmark.outcome = "observation_elapsed"
+                    stopSelf()
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (error: Exception) {
+                benchmark.note("replay_error", "type" to error.javaClass.simpleName)
+                scheduleBenchmark(benchmark, 0L) {
+                    benchmark.outcome = "replay_error"
+                    stopSelf()
+                }
+            }
+        }, "PocketHUD-BenchmarkReplay").apply { start() }
+    }
+
+    private fun startBenchmarkMicrophone(benchmark: LiveAudioBenchmark) {
+        benchmark.started = true
+        Log.i(LiveAudioBenchmark.TAG, "LIVE_BENCH_READY id=${benchmark.id} mode=microphone")
+        scheduleBenchmark(benchmark, 3000L) {
+            val now = SystemClock.elapsedRealtime()
+            benchmark.note("input_begin", "planned_playback_ms" to benchmark.playbackMs)
+            Log.i(LiveAudioBenchmark.TAG, "LIVE_BENCH_INPUT_BEGIN id=${benchmark.id} elapsed_ms=$now")
+        }
+        scheduleBenchmark(benchmark, 4000L + benchmark.playbackMs + benchmark.tailMs) {
+            benchmark.outcome = "observation_elapsed"
+            stopSelf()
+        }
+    }
+
+    private fun finishBenchmark(benchmark: LiveAudioBenchmark) {
+        val turns = JSONArray()
+        synchronized(sessionDialogueTurns) {
+            for (turn in sessionDialogueTurns) {
+                turns.put(JSONObject().put("italian", turn.italianText)
+                    .put("russian", turn.russianText).put("finalized", turn.isFinalized))
+            }
+        }
+        benchmark.finish(
+            JSONObject().put("model", LiveTranslateReference.MODEL_NAME)
+                .put("source_bytes", benchmark.wavInfo?.dataSize ?: JSONObject.NULL)
+                .put("captured_bytes", benchmark.capturedBytes.get())
+                .put("offered_bytes", livePcmOfferedBytes.get())
+                .put("ws_accepted_bytes", livePcmAcceptedBytes.get())
+                .put("overflow_bytes", livePcmOverflowBytes.get())
+                .put("cleared_bytes", livePcmClearedBytes.get())
+                .put("not_sent_bytes", livePcmNotSentBytes.get())
+                .put("rejected_chunks", livePcmRejectedChunks.get())
+                .put("max_queue_delay_ms", livePcmMaxQueueDelayMs.get())
+                .put("queued_chunks", audioSendQueue.size)
+                .put("server_messages", serverMessagesReceived)
+                .put("playback_enqueued_bytes", audioPlaybackBytesEnqueued.get())
+                .put("playback_written_bytes", audioPlaybackBytesWritten.get())
+                .put("playback_write_errors", audioPlaybackWriteErrors.get())
+                .put("speaker_fallback", forceSpeakerOutput)
+                .put("dialogue_turns", turns)
+        )
+        liveBenchmark = null
     }
 
     private fun startAndroidInput(): Boolean {
@@ -3553,6 +3774,10 @@ class PocketService : Service() {
                             if (accepted) {
                                 acceptedBySocket = true
                                 livePcmAcceptedBytes.addAndGet(chunk.pcm.size.toLong())
+                                liveBenchmark?.note(
+                                    "ws_accepted", "sequence" to chunk.sequence,
+                                    "bytes" to chunk.pcm.size, "queue_delay_ms" to delay
+                                )
                                 chunksSent++
                                 bytesSent += chunk.pcm.size
                                 if (chunk.source == MicSource.SOUNDCORE_D3200) {
@@ -4522,6 +4747,9 @@ class PocketService : Service() {
     override fun onDestroy() {
         val wasRunning = isRunning
         isRunning = false
+        val benchmark = liveBenchmark
+        if (benchmark != null) mainHandler.removeCallbacksAndMessages(benchmark)
+        benchmarkReplayThread?.interrupt()
         stopLiveOutput()
         logD3200("service_on_destroy engine=$selectedEngine mic=$selectedMicSource state=$connectionState running=$wasRunning")
         getSystemService(AudioManager::class.java)?.unregisterAudioDeviceCallback(audioDeviceCallback)
@@ -4562,10 +4790,12 @@ class PocketService : Service() {
         lastDiagnosticSnapshot = buildDiagnosticSnapshot()
 
         // Автоматически архивируем завершённую сессию диалога в постоянную историю
-        try {
-            DialogueHistoryManager.saveSession(this, sessionDialogueTurns)
-        } catch (e: Exception) {
-            Log.e(tag, "Ошибка архивации диалога при остановке сервиса: ${e.message}", e)
+        if (benchmark == null) {
+            try {
+                DialogueHistoryManager.saveSession(this, sessionDialogueTurns)
+            } catch (e: Exception) {
+                Log.e(tag, "Ошибка архивации диалога при остановке сервиса: ${e.message}", e)
+            }
         }
 
         inputTagCleaner.reset()
@@ -4587,12 +4817,18 @@ class PocketService : Service() {
         mainHandler.removeCallbacks(simulIdleRunnable)
 
         clearLivePcmQueue()
-        sendThread?.interrupt()
+        val sender = sendThread
+        sender?.interrupt()
+        if (benchmark != null && sender != null) {
+            sender.join(200)
+            if (sender.isAlive) benchmark.note("sender_still_active_at_snapshot")
+        }
         sendThread = null
 
         stopAndroidCapture()
         restoreAudioRouting()
         stopLiveArchive()
+        if (benchmark != null) finishBenchmark(benchmark)
         audioRoutingThread.quitSafely()
 
         webSocket?.close(1000, "Service stopped")

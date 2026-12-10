@@ -7,6 +7,43 @@ No live API results yet. Do not select a winning configuration before measuring.
 From repository root: python -m unittest discover -s tools -p test_gemini_live_ab.py
 Android: ./gradlew testDebugUnitTest assembleDebug
 
+## Installed app: digital replay and microphone
+
+Run on an ADB-connected Android phone with the debug APK installed and the
+app's existing Gemini connection configured. End the regular translation
+session before starting a benchmark.
+
+```text
+python tools/pockethud_live_ab.py input.wav --adb /path/to/adb --id digital-a100-01 --out /private/results/digital-a100-01
+python tools/pockethud_live_ab.py input.wav --adb /path/to/adb --id soundcore-stock-01 --out /private/results/soundcore-stock-01 --mode microphone --mic SOUNDCORE_SCO
+```
+
+WAV replay checks the file hash over ADB, then sends unaltered mono 16 kHz
+PCM16 through the app archive, WebSocket queue, Gemini response handling,
+subtitles and AudioTrack. The SHA-256 of replayed samples excludes the silence
+tail and must match the host samples. Use `--chunk-ms 20|40|60|100` for the
+digital path. Use `--profile minimal` or `--profile custom --instruction FILE`
+for a different setup instruction.
+
+Microphone mode uses the app's normal AudioRecord and Windows' default
+playback device. Select the PC speakers before testing and keep microphone
+placement and volume fixed. The app allows three seconds of capture warm-up
+before the host starts playback. Use `--effects stock|raw|ns|agc|aec` and
+`--source stock|recognition|communication|microphone|camcorder|unprocessed`
+for controlled repeats. Raw mode requests no extra app effects. Verify the
+reported AudioRecord source and enabled effects because the device may apply
+its own processing. Use `--screen-off` to exercise background capture and
+playback after foreground-service startup.
+
+The output includes app events, sanitized metrics, captured PCM and a 24 kHz
+server audio WAV. Decoder, route and AudioTrack timing evidence use the device's
+monotonic clock. For acoustic latency, align the captured source WAV to the
+reference audio. The PC playback request and physical audio onset can differ.
+Frames with a PCM peak of at least 256 count as signal for timing; this does not
+establish that they contain speech. Socket acceptance records client queueing
+and AudioTrack writes record Android delivery. Listen to the result to verify
+audibility. Keep evidence outside Git.
+
 ## Live comparison (local, key required)
 Install websockets >=14,<16. Set GEMINI_API_KEY via the local environment, not in source, shell arguments, CI logs or repository.
 Convert a consented recording locally to mono PCM16 16000 Hz WAV (e.g. ffmpeg).

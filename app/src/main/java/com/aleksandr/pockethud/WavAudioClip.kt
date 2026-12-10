@@ -30,12 +30,13 @@ data class FrameBounds(
 object WavAudioClip {
     const val MAX_PCM_BYTES = 0xFFFF_FFFFL - 37L
 
-    fun pcmHeader(dataSize: Long): ByteArray {
+    fun pcmHeader(dataSize: Long, sampleRate: Int = 16000): ByteArray {
         require(dataSize in 0..MAX_PCM_BYTES && dataSize % 2 == 0L)
+        require(sampleRate in 1..Int.MAX_VALUE / 2)
         return ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray(Charsets.US_ASCII)).putInt((36L + dataSize).toInt())
             put("WAVEfmt ".toByteArray(Charsets.US_ASCII)).putInt(16)
-            putShort(1).putShort(1).putInt(16000).putInt(32000)
+            putShort(1).putShort(1).putInt(sampleRate).putInt(sampleRate * 2)
             putShort(2).putShort(16)
             put("data".toByteArray(Charsets.US_ASCII)).putInt(dataSize.toInt())
         }.array()
