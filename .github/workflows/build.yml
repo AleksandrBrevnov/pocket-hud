@@ -28,6 +28,16 @@ jobs:
       - name: Test D3200 keystore metadata probe with synthetic fixtures
         run: python3 -m unittest discover -s tools -p 'test_d3200_keystore_metadata_probe.py' -v
 
+      - name: Set up Python for translation benchmark checks
+        if: github.ref == 'refs/heads/asr-test/pockethud-live-quality-20261210'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Test translation benchmark harnesses
+        if: github.ref == 'refs/heads/asr-test/pockethud-live-quality-20261210'
+        run: python -m unittest discover -s tools -p 'test_*live_ab.py' -v
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -35,7 +45,14 @@ jobs:
           java-version: '17'
 
       - name: Accept Android SDK Licenses
+        if: github.ref != 'refs/heads/asr-test/pockethud-live-quality-20261210'
         run: yes | sdkmanager --licenses || true
+
+      - name: Set up the SDK for the translation benchmark branch
+        if: github.ref == 'refs/heads/asr-test/pockethud-live-quality-20261210'
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

@@ -21,7 +21,9 @@ python tools/pockethud_live_ab.py input.wav --adb /path/to/adb --id soundcore-st
 WAV replay checks the file hash over ADB, then sends unaltered mono 16 kHz
 PCM16 through the app archive, WebSocket queue, Gemini response handling,
 subtitles and AudioTrack. The SHA-256 of replayed samples excludes the silence
-tail and must match the host samples. Use `--chunk-ms 20|40|60|100` for the
+tail and must match the host samples. A comparable replay also requires full
+capture, archive and local WebSocket acceptance and zero internal PCM losses.
+Use `--chunk-ms 20|40|60|100` for the
 digital path. Use `--profile minimal` or `--profile custom --instruction FILE`
 for a different setup instruction.
 
@@ -35,8 +37,9 @@ reported AudioRecord source and enabled effects because the device may apply
 its own processing. Use `--screen-off` to exercise background capture and
 playback after foreground-service startup.
 
-The output includes app events, sanitized metrics, captured PCM and a 24 kHz
-server audio WAV. Decoder, route and AudioTrack timing evidence use the device's
+The output includes app events, a per-run service log, sanitized metrics,
+captured PCM and a 24 kHz server audio WAV. Decoder, route and AudioTrack
+timing evidence use the device's
 monotonic clock. For acoustic latency, align the captured source WAV to the
 reference audio. The PC playback request and physical audio onset can differ.
 Frames with a PCM peak of at least 256 count as signal for timing; this does not

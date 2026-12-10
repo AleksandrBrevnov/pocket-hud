@@ -358,6 +358,10 @@ class PocketService : Service() {
     private var sendThread: Thread? = null
     @Volatile private var liveBenchmark: LiveAudioBenchmark? = null
     private var benchmarkReplayThread: Thread? = null
+    private data class BenchmarkDialogueState(
+        val turns: List<DialogueTurn>, val italian: String, val russian: String, val diagnostics: String
+    )
+    private var benchmarkPreviousDialogue: BenchmarkDialogueState? = null
 
     // Очереди: захват микрофона и воспроизведение аудио
     private data class LiveInputChunk(val source: MicSource, val pcm: ByteArray, val capture: LiveAndroidInput?, val sequence: Long, val queuedAtMs: Long)
@@ -830,6 +834,9 @@ class PocketService : Service() {
         if (benchmarkRequested && intent != null) {
             try {
                 liveBenchmark = LiveAudioBenchmark.open(this, intent)
+                benchmarkPreviousDialogue = BenchmarkDialogueState(
+                    getSessionDialogueTurns(), getSessionItalianText(), getSessionRussianText(), lastDiagnosticSnapshot
+                )
             } catch (error: Exception) {
                 val id = intent.getStringExtra(LiveAudioBenchmark.EXTRA_RUN_ID)
                     ?.takeIf(LiveAudioBenchmark::validRunId) ?: "invalid"
@@ -968,11 +975,12 @@ class PocketService : Service() {
         try {
             val timestamp = logDateFormat.format(Date())
             val line = if (details.isBlank()) "[$timestamp] $event\n" else "[$timestamp] $event $details\n"
-            val file = getLogFile(this)
+            val benchmark = liveBenchmark
+            val file = benchmark?.let { File(it.directory, "service.log") } ?: getLogFile(this)
 
             // Защита от переполнения: ротация при размере > 3 МБ
             if (file.exists() && file.length() > 3 * 1024 * 1024L) {
-                val oldFile = File(file.parentFile, "pocket_hud_session.old.log")
+                val oldFile = File(file.parentFile, if (benchmark == null) "pocket_hud_session.old.log" else "service.old.log")
                 if (oldFile.exists()) oldFile.delete()
                 file.renameTo(oldFile)
             }
@@ -1090,7 +1098,8 @@ class PocketService : Service() {
     private fun logD3200(event: String) {
         try {
             val time = logDateFormat.format(Date())
-            getD3200LogFile(this).appendText("[$time] $event\n", Charsets.UTF_8)
+            val file = liveBenchmark?.let { File(it.directory, "d3200.log") } ?: getD3200LogFile(this)
+            file.appendText("[$time] $event\n", Charsets.UTF_8)
         } catch (error: java.io.IOException) {
             Log.w(tag, "Не удалось записать диагностику D3200", error)
         }
@@ -1381,13 +1390,7 @@ class PocketService : Service() {
             hasPendingTranslation = false
             currentTurnInputSpeech = null
 
-            // Автосохранение кэша и архива сессии при финализации реплики
-            try {
-                DialogueHistoryManager.saveCurrentSessionCache(this@PocketService, sessionDialogueTurns)
-                DialogueHistoryManager.saveSession(this@PocketService, sessionDialogueTurns, isAutoArchive = true)
-            } catch (e: Exception) {
-                // Игнорируем ошибки дискового ввода-вывода в фоновом цикле
-            }
+            persistLiveDialogue(archive = true)
         }
 
         if (isRotationPending) {
@@ -1488,10 +1491,7 @@ class PocketService : Service() {
                 val turnCopy = newTurn.copy()
                 onDialogueTurnUpdated?.invoke(idx, turnCopy, true)
             }
-            try {
-                DialogueHistoryManager.saveCurrentSessionCache(this@PocketService, sessionDialogueTurns)
-            } catch (e: Exception) {
-            }
+            persistLiveDialogue()
         }
     }
 
@@ -1621,12 +1621,21 @@ class PocketService : Service() {
 
         appendToSessionBuilder(sessionRussianBuilder, cleanedText)
         notifyTextReceived(cleanedText)
-        try {
-            DialogueHistoryManager.saveCurrentSessionCache(this@PocketService, sessionDialogueTurns)
-        } catch (e: Exception) {
-        }
+        persistLiveDialogue()
 
         scheduleNotificationUpdate(currentSentence, recentTranslations.toString().trim())
+    }
+
+    private fun persistLiveDialogue(archive: Boolean = false) {
+        if (liveBenchmark != null) return
+        synchronized(sessionDialogueTurns) {
+            try {
+                DialogueHistoryManager.saveCurrentSessionCache(this, sessionDialogueTurns)
+                if (archive) DialogueHistoryManager.saveSession(this, sessionDialogueTurns, isAutoArchive = true)
+            } catch (_: Exception) {
+                // Continue live streaming if the normal dialogue storage is unavailable.
+            }
+        }
     }
 
     // AudioManager's preferences are requests. The capture/playback threads check the actual routes.
@@ -3598,6 +3607,22 @@ class PocketService : Service() {
                 .put("speaker_fallback", forceSpeakerOutput)
                 .put("dialogue_turns", turns)
         )
+        benchmarkPreviousDialogue?.let { previous ->
+            synchronized(sessionDialogueTurns) {
+                sessionDialogueTurns.clear()
+                sessionDialogueTurns.addAll(previous.turns)
+            }
+            synchronized(sessionItalianBuilder) {
+                sessionItalianBuilder.setLength(0)
+                sessionItalianBuilder.append(previous.italian)
+            }
+            synchronized(sessionRussianBuilder) {
+                sessionRussianBuilder.setLength(0)
+                sessionRussianBuilder.append(previous.russian)
+            }
+            lastDiagnosticSnapshot = previous.diagnostics
+        }
+        benchmarkPreviousDialogue = null
         liveBenchmark = null
     }
 

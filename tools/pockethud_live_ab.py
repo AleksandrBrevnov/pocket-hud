@@ -56,6 +56,27 @@ def export_results(adb_cmd, run_id, out):
     return out / BENCH_DIR / run_id
 
 
+def replay_comparison(metrics, events, host_pcm_sha256):
+    replay_hash = next((event["pcm_sha256"] for event in events if event["event"] == "input_replay_end"), None)
+    same_pcm = replay_hash == host_pcm_sha256
+    expected = metrics["source_bytes"] + 32 * metrics["tail_ms"]
+    balance_ok = all(metrics[key] == expected for key in ("captured_bytes", "offered_bytes", "ws_accepted_bytes"))
+    balance_ok = balance_ok and all(
+        metrics[key] == 0 for key in ("overflow_bytes", "cleared_bytes", "not_sent_bytes", "rejected_chunks", "queued_chunks")
+    )
+    archives = [event for event in events if event["event"] == "capture_archive"]
+    archive_ok = len(archives) == 1 and all(
+        archive["finalized"] and archive["bytes"] == expected and not archive["error"] for archive in archives
+    )
+    return {
+        "device_input_matches_host_pcm": same_pcm,
+        "pcm_expected_with_tail_bytes": expected,
+        "pcm_balance_ok": balance_ok,
+        "capture_archive_ok": archive_ok,
+        "input_replay_comparable": same_pcm and balance_ok and archive_ok,
+    }
+
+
 def run(args, pcm):
     adb_cmd = [args.adb]
     if args.serial:
@@ -137,15 +158,14 @@ def run(args, pcm):
     if args.mode == "wav":
         with (result / "events.jsonl").open(encoding="utf-8") as stream:
             events = [json.loads(row) for row in stream]
-        replay_hash = next((event["pcm_sha256"] for event in events if event["event"] == "input_replay_end"), None)
-        playback["device_input_matches_host_pcm"] = replay_hash == pcm_sha256
+        playback.update(replay_comparison(metrics, events, pcm_sha256))
     playback["host_input_pcm_sha256"] = pcm_sha256
     (args.out / "host-metrics.json").write_text(json.dumps(playback, indent=2), encoding="utf-8")
     print(json.dumps({key: value for key, value in metrics.items() if key != "dialogue_turns"}, ensure_ascii=False))
     print(f"Evidence: {result}")
     observation_ok = metrics["status"] == "observation_elapsed" and not metrics["evidence_failed"]
     if args.mode == "wav":
-        observation_ok = observation_ok and playback["device_input_matches_host_pcm"]
+        observation_ok = observation_ok and playback["input_replay_comparable"]
     else:
         observation_ok = observation_ok and "host_play_requested_unix_ns" in playback
     return 0 if observation_ok else 1
