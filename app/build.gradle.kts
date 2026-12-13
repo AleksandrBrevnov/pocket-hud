@@ -11,8 +11,8 @@ android {
         applicationId = "com.aleksandr.pockethud"
         minSdk = 26
         targetSdk = 34
-        versionCode = 89
-        versionName = "1.0.85-live-quality"
+        versionCode = 90
+        versionName = "1.0.86-redesign"
         testInstrumentationRunner = "com.aleksandr.pockethud.qa.GeminiWavReplay"
     }
 
@@ -54,5 +54,5 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("com.google.mlkit:translate:17.0.3")
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
 }

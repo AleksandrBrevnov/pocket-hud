@@ -11,7 +11,7 @@ class LiveInputRouteTest {
     @Test
     fun usbMicrophoneUsesLivePcmCaptureAndRejectsFallback() {
         val usb = MicSource.USB_C
-        assertEquals(TranslationEngine.LIVE_WEBSOCKET, usb.resolveEngine(TranslationEngine.CASCADED_REST))
+        assertEquals(TranslationEngine.LIVE_WEBSOCKET, usb.resolveEngine(TranslationEngine.LIVE_WEBSOCKET))
         assertTrue(canUseLiveExternalInput(usb, 4, 4, AudioDeviceInfo.TYPE_USB_DEVICE))
         assertFalse(canUseLiveExternalInput(usb, 4, 4, AudioDeviceInfo.TYPE_BUILTIN_MIC))
         assertFalse(canUseLiveExternalInput(usb, 4, 5, AudioDeviceInfo.TYPE_USB_HEADSET))

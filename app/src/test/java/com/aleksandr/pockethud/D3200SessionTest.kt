@@ -60,10 +60,8 @@ class D3200SessionTest {
     }
 
     @Test fun onlyLiveEngineAcceptsSoundcore() {
-        assertEquals(TranslationEngine.LIVE_WEBSOCKET,
-            MicSource.SOUNDCORE_D3200.resolveEngine(TranslationEngine.CASCADED_REST))
-        for (source in listOf(MicSource.SMARTPHONE, MicSource.BLUETOOTH)) {
-            for (engine in TranslationEngine.entries) assertEquals(engine, source.resolveEngine(engine))
+        for (source in MicSource.entries) {
+            assertEquals(TranslationEngine.LIVE_WEBSOCKET, source.resolveEngine(TranslationEngine.LIVE_WEBSOCKET))
         }
     }
 

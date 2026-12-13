@@ -31,11 +31,6 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -71,13 +66,11 @@ enum class MicSource {
         get() = usesBluetoothInput || this == USB_C
 
     fun resolveEngine(requested: TranslationEngine): TranslationEngine =
-        if (this == SOUNDCORE_D3200 || this == USB_C || this == SOUNDCORE_SCO)
-            TranslationEngine.LIVE_WEBSOCKET else requested
+        TranslationEngine.LIVE_WEBSOCKET
 }
 
 enum class TranslationEngine {
-    CASCADED_REST,     // Вариант А: Continuous SpeechRecognizer (it-IT) + REST Flash + TTS (по умолчанию)
-    LIVE_WEBSOCKET     // Вариант Б: Gemini Live WebSocket
+    LIVE_WEBSOCKET     // Gemini Live WebSocket
 }
 
 internal class LiveInputEpoch(external: Boolean) {
@@ -297,7 +290,7 @@ class PocketService : Service() {
 
     @Volatile private var liveAndroidInput: LiveAndroidInput? = null
     @Volatile private var liveAudioOutput: LiveAudioOutput? = null
-    @Volatile private var activeEngine = TranslationEngine.CASCADED_REST
+    @Volatile private var activeEngine = TranslationEngine.LIVE_WEBSOCKET
     private val audioRecord get() = liveAndroidInput?.record
 
     // Аппаратные эффекты Android DSP
@@ -424,47 +417,6 @@ class PocketService : Service() {
     private val notificationFlushRunnable = Runnable { flushPendingNotification() }
     private val simulIdleRunnable = Runnable { finalizeCurrentTurn() }
 
-    // Option A: Continuous Speech Recognition & REST Translation & TTS
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var recognizerIntent: Intent? = null
-    @Volatile private var isRecognitionPaused = false
-    @Volatile private var isAsrStarting = false
-    @Volatile private var isAsrListening = false
-    @Volatile private var consecutiveSpeechErrors = 0
-    @Volatile private var lastSpeechRecognitionError = 0
-
-    // Debounce & Phrase Merging (Anti-Fragmentation)
-    private val speechDebounceHandler = Handler(Looper.getMainLooper())
-    private var pendingDebounceRunnable: Runnable? = null
-    private val pendingPhraseBuilder = StringBuilder()
-    private var pendingPhraseTurnId: Long? = null
-    private var lastSpeechArrivalTime = 0L
-
-    private var tts: TextToSpeech? = null
-    @Volatile private var isTtsInitialized = false
-    @Volatile private var isTtsSpeaking = false
-    private val ttsWatchdogRunnable = Runnable {
-        if (isTtsSpeaking) {
-            Log.w(tag, "TTS Watchdog: сброс зависшего флага isTtsSpeaking")
-            isTtsSpeaking = false
-            if (isRunning && selectedEngine == TranslationEngine.CASCADED_REST) {
-                if (isRecognitionPaused) {
-                    resumeRecognition()
-                } else if (!isAsrListening && !isAsrStarting) {
-                    startListeningSafe()
-                }
-            }
-        }
-    }
-
-    @Volatile private var activeRestModel: String = "gemini-3.5-flash-lite"
-    private val spokenTurnIds = java.util.Collections.synchronizedSet(HashSet<Long>())
-
-    private val restHttpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
-
     private val logDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
 
     companion object {
@@ -478,41 +430,20 @@ class PocketService : Service() {
         const val EXTRA_IS_MUTED = "extra_is_muted"
         const val EXTRA_MIC_SOURCE = "extra_mic_source"
         const val EXTRA_TRANSLATION_ENGINE = "extra_translation_engine"
-        const val EXTRA_REST_MODEL = "extra_rest_model"
-        const val EXTRA_TTS_MODE = "extra_tts_mode"
 
         // Wear OS / Xiaomi Watch 2 Companion Control Actions
         const val ACTION_TOGGLE_MUTE = "com.aleksandr.pockethud.ACTION_TOGGLE_MUTE"
         const val ACTION_SWITCH_MIC = "com.aleksandr.pockethud.ACTION_SWITCH_MIC"
         const val ACTION_CLEAR_SUBTITLES = "com.aleksandr.pockethud.ACTION_CLEAR_SUBTITLES"
         const val ACTION_STOP_SERVICE = "com.aleksandr.pockethud.ACTION_STOP_SERVICE"
-        const val ACTION_SWITCH_ENGINE = "com.aleksandr.pockethud.ACTION_SWITCH_ENGINE"
-        const val ACTION_SWITCH_TTS_MODE = "com.aleksandr.pockethud.ACTION_SWITCH_TTS_MODE"
-
-        val REST_FLASH_MODELS = listOf(
-            "gemini-3.5-flash-lite",
-            "gemini-3.8-flash",
-            "gemini-flash-latest"
-        )
 
         @Volatile
         var isServiceActive = false
 
         @Volatile
-        var selectedEngine: TranslationEngine = TranslationEngine.CASCADED_REST
+        var selectedEngine: TranslationEngine = TranslationEngine.LIVE_WEBSOCKET
             set(value) {
-                if (field == value || currentInstance?.liveStop?.requested == true) return
-                val allowed = selectedMicSource.resolveEngine(value)
-                if (field == allowed) return
-                field = allowed
-                currentInstance?.applyEngineChange(allowed)
-            }
-
-        @Volatile
-        var selectedRestModel: String = "gemini-3.5-flash-lite"
-            set(value) {
-                field = value
-                currentInstance?.applyRestModelChange(value)
+                field = TranslationEngine.LIVE_WEBSOCKET
             }
 
         @Volatile
@@ -527,7 +458,6 @@ class PocketService : Service() {
             set(value) {
                 if (field == value || currentInstance?.liveStop?.requested == true) return
                 field = value
-                selectedEngine = value.resolveEngine(selectedEngine)
                 currentInstance?.applyMicSourceChange(value)
             }
 
@@ -555,15 +485,30 @@ class PocketService : Service() {
             }
         }
 
-        @Volatile
-        var selectedTtsMode: TtsMode = TtsMode.GIST_ONLY
-            set(value) {
-                field = value
-                currentInstance?.applyTtsModeChange(value)
-            }
-
         // Потокобезопасный реестр слушателей PocketService
         private val listeners = java.util.concurrent.CopyOnWriteArrayList<PocketServiceListener>()
+        private val dialogueListeners = java.util.concurrent.CopyOnWriteArrayList<(Int, DialogueTurn, Boolean) -> Unit>()
+
+        fun addDialogueListener(listener: (Int, DialogueTurn, Boolean) -> Unit) {
+            if (!dialogueListeners.contains(listener)) {
+                dialogueListeners.add(listener)
+            }
+        }
+
+        fun removeDialogueListener(listener: (Int, DialogueTurn, Boolean) -> Unit) {
+            dialogueListeners.remove(listener)
+        }
+
+        fun notifyDialogueTurnUpdated(turnIndex: Int, turn: DialogueTurn, isNew: Boolean) {
+            onDialogueTurnUpdated?.invoke(turnIndex, turn, isNew)
+            for (listener in dialogueListeners) {
+                try {
+                    listener(turnIndex, turn, isNew)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Error in dialogue listener: ${e.message}")
+                }
+            }
+        }
 
         fun addListener(listener: PocketServiceListener) {
             if (!listeners.contains(listener)) {
@@ -605,9 +550,6 @@ class PocketService : Service() {
         @Volatile var onTelemetryUpdated: ((micAmp: Int, chunks: Long, responses: Long) -> Unit)? = null
         @Volatile var onMuteStateChanged: ((Boolean) -> Unit)? = null
         @Volatile var onMicSourceChanged: ((MicSource) -> Unit)? = null
-        @Volatile var onEngineChanged: ((TranslationEngine) -> Unit)? = null
-        @Volatile var onRestModelChanged: ((String) -> Unit)? = null
-        @Volatile var onTtsModeChanged: ((TtsMode) -> Unit)? = null
 
         // Диалог текущей сессии (Google Translate Conversation Mode)
         private val sessionDialogueTurns = ArrayList<DialogueTurn>()
@@ -730,11 +672,6 @@ class PocketService : Service() {
         getSystemService(AudioManager::class.java)?.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
         createNotificationChannels()
         logEvent("SERVICE_CREATE")
-        try {
-            LocalTranslateManager.initialize(this)
-        } catch (e: Exception) {
-            Log.w(tag, "Ошибка инициализации LocalTranslateManager: ${e.message}")
-        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -758,30 +695,6 @@ class PocketService : Service() {
                     logEvent("WEAR_ACTION_SWITCH_MIC", "(nextSource=$nextSource)")
                     selectedMicSource = nextSource
                     onMicSourceChanged?.invoke(nextSource)
-                    return START_STICKY
-                }
-                ACTION_SWITCH_ENGINE -> {
-                    val nextEngine = if (selectedEngine == TranslationEngine.CASCADED_REST) {
-                        TranslationEngine.LIVE_WEBSOCKET
-                    } else {
-                        TranslationEngine.CASCADED_REST
-                    }
-                    triggerWearHapticFeedback()
-                    logEvent("WEAR_ACTION_SWITCH_ENGINE", "(nextEngine=$nextEngine)")
-                    selectedEngine = nextEngine
-                    onEngineChanged?.invoke(selectedEngine)
-                    return START_STICKY
-                }
-                ACTION_SWITCH_TTS_MODE -> {
-                    val nextMode = when (selectedTtsMode) {
-                        TtsMode.GIST_ONLY -> TtsMode.FULL_PHRASE
-                        TtsMode.FULL_PHRASE -> TtsMode.MUTED
-                        TtsMode.MUTED -> TtsMode.GIST_ONLY
-                    }
-                    triggerWearHapticFeedback()
-                    logEvent("WEAR_ACTION_SWITCH_TTS_MODE", "(nextMode=$nextMode)")
-                    selectedTtsMode = nextMode
-                    onTtsModeChanged?.invoke(nextMode)
                     return START_STICKY
                 }
                 ACTION_CLEAR_SUBTITLES -> {
@@ -850,32 +763,7 @@ class PocketService : Service() {
             }
         }
 
-        val engineExtra = intent?.getStringExtra(EXTRA_TRANSLATION_ENGINE)
-        if (engineExtra != null) {
-            selectedEngine = try {
-                TranslationEngine.valueOf(engineExtra)
-            } catch (e: Exception) {
-                TranslationEngine.CASCADED_REST
-            }
-        }
-
-        val restModelExtra = intent?.getStringExtra(EXTRA_REST_MODEL)
-        val validRestModel = if (!restModelExtra.isNullOrBlank() && restModelExtra in REST_FLASH_MODELS) {
-            restModelExtra
-        } else {
-            "gemini-3.5-flash-lite"
-        }
-        selectedRestModel = validRestModel
-        activeRestModel = validRestModel
-
-        val ttsModeExtra = intent?.getStringExtra(EXTRA_TTS_MODE)
-        if (ttsModeExtra != null) {
-            selectedTtsMode = try {
-                TtsMode.valueOf(ttsModeExtra)
-            } catch (e: Exception) {
-                TtsMode.GIST_ONLY
-            }
-        }
+        selectedEngine = TranslationEngine.LIVE_WEBSOCKET
 
         if (isRunning) return START_STICKY
         activeApiKey = apiKey
@@ -927,31 +815,17 @@ class PocketService : Service() {
 
         // Only Live archives its existing PCM stream; no independent microphone recorder.
         foregroundSource = selectedMicSource
-        activeEngine = selectedEngine
-        logEvent("AUDIO_ARCHIVE_POLICY", "live=shared_pcm_wav, cascaded=not_recorded, soundcore=device_recording")
+        activeEngine = TranslationEngine.LIVE_WEBSOCKET
+        logEvent("AUDIO_ARCHIVE_POLICY", "live=shared_pcm_wav, soundcore=device_recording")
 
-        if (activeEngine == TranslationEngine.CASCADED_REST) {
-            // Немедленно выводим карточку субтитров для часов Xiaomi Watch 2 (Wear OS 5)
-            updateOngoingNotification(
-                "⚡ Подключение...",
-                "PocketHUD v1.0.46 активен (Каскадный ASR + REST Flash). Слушаю итальянскую речь..."
-            )
-            notifyStatusChanged("⚡ Каскадный режим активен (ASR + REST Flash)")
-            setupAudioRouting()
-            initTts()
-            initSpeechRecognizer()
-            startListeningSafe()
-        } else {
-            // Немедленно выводим карточку субтитров для часов Xiaomi Watch 2 (Wear OS 5)
-            updateOngoingNotification(
-                "🔵 Подключение...",
-                "PocketHUD v1.0.46 активен. Ожидание подключения к Gemini Live API..."
-            )
-            setupAudioRouting()
-            notifyStatusChanged("🔵 Подключение к Google Gemini Live API...")
-            initAudioOutput()
-            connectWebSocket(apiKey)
-        }
+        updateOngoingNotification(
+            "🔵 Подключение...",
+            "PocketHUD ${installedAppVersion()} активен. Ожидание подключения к Gemini Live API..."
+        )
+        setupAudioRouting()
+        notifyStatusChanged("🔵 Подключение к Google Gemini Live API...")
+        initAudioOutput()
+        connectWebSocket(apiKey)
 
         return START_NOT_STICKY
     }
@@ -984,18 +858,8 @@ class PocketService : Service() {
 
     fun applyMuteState(muted: Boolean) {
         logEvent("MUTE_STATE_CHANGED", "(isMuted=$muted)")
-        if (activeEngine == TranslationEngine.CASCADED_REST) {
-            if (muted) {
-                try {
-                    tts?.stop()
-                } catch (e: Exception) {}
-                isTtsSpeaking = false
-                resumeRecognition()
-            }
-        } else {
-            val output = liveAudioOutput
-            if (muted && output != null) resetLivePlayback(output)
-        }
+        val output = liveAudioOutput
+        if (muted && output != null) resetLivePlayback(output)
 
         // Обновляем текст постоянного сервиса при переключении звука
         try {
@@ -1040,20 +904,15 @@ class PocketService : Service() {
             inputCommunicationDeviceKey = null
             logEvent("MIC_SOURCE_CHANGE", "from=$previous to=$newSource")
             forceSpeakerOutput = false
-            if (activeEngine == TranslationEngine.CASCADED_REST) {
-                setupAudioRouting()
-                restartSpeechRecognizer()
-            } else {
-                stopD3200("microphone_source_change")
-                stopAndroidCapture()
-                clearLivePcmQueue()
-                if (newSource == MicSource.SOUNDCORE_D3200) stopLiveArchive()
-                stopLiveOutput()
-                setupAudioRouting()
-                outputRecoveryAttempts = 0
-                initAudioOutput()
-                if (isSetupComplete) startRecording()
-            }
+            stopD3200("microphone_source_change")
+            stopAndroidCapture()
+            clearLivePcmQueue()
+            if (newSource == MicSource.SOUNDCORE_D3200) stopLiveArchive()
+            stopLiveOutput()
+            setupAudioRouting()
+            outputRecoveryAttempts = 0
+            initAudioOutput()
+            if (isSetupComplete) startRecording()
             if (lastPostedSubtitleText.isNotBlank()) {
                 updateOngoingNotification(lastPostedSubtitleText, lastPostedSubtitleHistory)
             }
@@ -1388,7 +1247,7 @@ class PocketService : Service() {
                         Log.d(tag, "Речь зафиксирована ($origPrompt), но перевод не сгенерирован (TRANSLATION_EMPTY)")
                     }
                     val turnCopy = turn.copy()
-                    onDialogueTurnUpdated?.invoke(i, turnCopy, false)
+                    notifyDialogueTurnUpdated(i, turnCopy, false)
                 }
             }
             persistLiveDialogue(archive = true)
@@ -1441,7 +1300,7 @@ class PocketService : Service() {
             replaceLiveSessionText(sessionItalianBuilder, sessionDialogueTurns.map { it.italianText })
             replaceLiveSessionText(sessionRussianBuilder, sessionDialogueTurns.map { it.russianText })
         }
-        changes.forEach { (index, turn, isNew) -> onDialogueTurnUpdated?.invoke(index, turn, isNew) }
+        changes.forEach { (index, turn, isNew) -> notifyDialogueTurnUpdated(index, turn, isNew) }
         persistLiveDialogue()
 
         if (translationDelta.isNotBlank()) {
@@ -1522,8 +1381,6 @@ class PocketService : Service() {
                     if (selectedOutputRemoved) affected.expectedDevice = null
                 }
             }
-            if (activeEngine == TranslationEngine.CASCADED_REST && requiresHeadphones() &&
-                removedHeadphones && !isEarphoneConnected()) tts?.stop()
             onLiveAudioDevicesChanged(removedDevices)
         }
     }
@@ -2070,15 +1927,10 @@ class PocketService : Service() {
         val qBytes = playback?.pendingBytes ?: 0
         return buildString {
             appendLine("=== POCKET HUD СВОДКА ДИАГНОСТИКИ ===")
-            appendLine("Версия: v1.0.46")
+            appendLine("Версия: ${installedAppVersion()}")
             appendLine("Время работы: %02d:%02d".format(mm, ss))
             appendLine("--- ДВИЖОК ПЕРЕВОДА ---")
             appendLine("Активный движок: ${selectedEngine.name}")
-            if (selectedEngine == TranslationEngine.CASCADED_REST) {
-                appendLine("Модель REST Flash: $activeRestModel (резерв: ${REST_FLASH_MODELS.joinToString(", ")})")
-                appendLine("TTS активен: $isTtsInitialized (воспроизведение: $isTtsSpeaking)")
-                appendLine("ASR распознавание: ${if (isRecognitionPaused) "ПАУЗА (TTS)" else "СЛУШАЕТ it-IT"} (ошибок: $consecutiveSpeechErrors)")
-            }
             appendLine("Статус сокета: $connectionState")
             appendLine("Сессионная ротация (Resumption): отключена (нативный Live Translate)")
             appendLine("Модель: ${LiveTranslateReference.MODEL_NAME}")
@@ -3731,924 +3583,6 @@ class PocketService : Service() {
         sendThread?.start()
     }
 
-    fun applyEngineChange(newEngine: TranslationEngine) {
-        logEvent("ENGINE_SWITCH_REQUESTED", "newEngine=$newEngine")
-        if (!isRunning) return
-
-        mainHandler.post {
-            if (!isRunning || liveStop.requested || selectedEngine != newEngine) return@post
-            if (activeEngine == newEngine) {
-                if (newEngine == TranslationEngine.LIVE_WEBSOCKET) startRecording()
-                return@post
-            }
-            activeEngine = newEngine
-            if (newEngine == TranslationEngine.CASCADED_REST) stopLiveOutput()
-            liveSocketGate.begin()
-            if (newEngine == TranslationEngine.CASCADED_REST) {
-                // Shut down WebSocket Live components
-                try {
-                    sessionRotationRunnable?.let { mainHandler.removeCallbacks(it) }
-                    sessionRotationRunnable = null
-                    setupWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
-                    setupWatchdogRunnable = null
-                    goAwayRunnable?.let { mainHandler.removeCallbacks(it) }
-                    goAwayRunnable = null
-                    reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
-                    reconnectRunnable = null
-                    mainHandler.removeCallbacks(simulIdleRunnable)
-                    webSocket?.close(1000, "Switching to Cascaded REST")
-                } catch (e: Exception) {
-                    webSocket?.cancel()
-                }
-                webSocket = null
-                isSetupComplete = false
-                isRotationPending = false
-
-                stopD3200("translation_engine_change")
-                stopAndroidCapture()
-                sendThread?.interrupt()
-                sendThread = null
-                stopLiveArchive()
-                clearLivePcmQueue()
-
-                // Start Cascaded REST components
-                setupAudioRouting()
-                initTts()
-                initSpeechRecognizer()
-                startListeningSafe()
-                val statusMsg = "⚡ Каскадный режим активен (ASR + REST Flash)"
-                notifyStatusChanged(statusMsg)
-                updateOngoingNotification(
-                    "⚡ Каскадный ASR+REST",
-                    "PocketHUD v1.0.46: переключено на каскадный перевод (ASR + REST Flash)"
-                )
-            } else {
-                // Shut down Cascaded REST components
-                mainHandler.removeCallbacks(ttsWatchdogRunnable)
-                try {
-                    speechRecognizer?.stopListening()
-                    speechRecognizer?.destroy()
-                } catch (e: Exception) {}
-                speechRecognizer = null
-
-                try {
-                    tts?.stop()
-                } catch (e: Exception) {}
-                isTtsSpeaking = false
-                isRecognitionPaused = false
-
-                // Start WebSocket Live components
-                forceSpeakerOutput = false
-                outputRecoveryAttempts = 0
-                setupAudioRouting()
-                initAudioOutput()
-                val statusMsg = "🔵 Подключение к Google Gemini Live API..."
-                notifyStatusChanged(statusMsg)
-                updateOngoingNotification(
-                    "🔵 Gemini Live WS",
-                    "PocketHUD v1.0.46: переключено на Gemini Live WebSocket..."
-                )
-                connectWebSocket(activeApiKey)
-            }
-            onEngineChanged?.invoke(newEngine)
-        }
-    }
-
-    fun applyRestModelChange(newModel: String) {
-        logEvent("REST_MODEL_CHANGED", "newModel=$newModel")
-        activeRestModel = newModel
-        onRestModelChanged?.invoke(newModel)
-    }
-
-    fun applyTtsModeChange(newMode: TtsMode) {
-        logEvent("TTS_MODE_CHANGED", "newMode=$newMode")
-        onTtsModeChanged?.invoke(newMode)
-    }
-
-    fun isEarphoneConnected(): Boolean {
-        return SmartTtsController.isEarphoneConnected(this)
-    }
-
-    private fun initTts() {
-        if (tts != null) return
-        try {
-            tts = TextToSpeech(applicationContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    val result = tts?.setLanguage(Locale("ru", "RU"))
-                    if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        Log.w(tag, "Русский язык TTS не поддерживается или отсутствуют данные")
-                        logEvent("TTS_LANG_UNSUPPORTED", "lang=ru-RU")
-                    } else {
-                        isTtsInitialized = true
-                        tts?.setSpeechRate(1.1f)
-                        tts?.setPitch(1.0f)
-                        logEvent("TTS_INITIALIZED", "lang=ru-RU, rate=1.1")
-                    }
-                } else {
-                    Log.w(tag, "Ошибка инициализации TextToSpeech: статус $status")
-                    logEvent("TTS_INIT_FAILED", "status=$status")
-                }
-            }
-
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {
-                    isTtsSpeaking = true
-                    mainHandler.removeCallbacks(ttsWatchdogRunnable)
-                    mainHandler.postDelayed(ttsWatchdogRunnable, 12000L)
-                }
-
-                override fun onDone(utteranceId: String?) {
-                    isTtsSpeaking = false
-                    mainHandler.removeCallbacks(ttsWatchdogRunnable)
-                    mainHandler.postDelayed({
-                        if (isRunning && selectedEngine == TranslationEngine.CASCADED_REST && !isTtsSpeaking) {
-                            if (isRecognitionPaused) {
-                                resumeRecognition()
-                            } else if (!isAsrListening && !isAsrStarting) {
-                                startListeningSafe()
-                            }
-                        }
-                    }, 150L)
-                }
-
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {
-                    isTtsSpeaking = false
-                    mainHandler.removeCallbacks(ttsWatchdogRunnable)
-                    mainHandler.post {
-                        if (isRunning && selectedEngine == TranslationEngine.CASCADED_REST) {
-                            if (isRecognitionPaused) {
-                                resumeRecognition()
-                            } else if (!isAsrListening && !isAsrStarting) {
-                                startListeningSafe()
-                            }
-                        }
-                    }
-                }
-
-                override fun onError(utteranceId: String?, errorCode: Int) {
-                    isTtsSpeaking = false
-                    mainHandler.removeCallbacks(ttsWatchdogRunnable)
-                    mainHandler.post {
-                        if (isRunning && selectedEngine == TranslationEngine.CASCADED_REST) {
-                            if (isRecognitionPaused) {
-                                resumeRecognition()
-                            } else if (!isAsrListening && !isAsrStarting) {
-                                startListeningSafe()
-                            }
-                        }
-                    }
-                }
-            })
-        } catch (e: Exception) {
-            Log.e(tag, "Исключение TextToSpeech: ${e.message}")
-            logEvent("TTS_EXCEPTION", "${e.message}")
-        }
-    }
-
-    private fun speakTts(russianText: String) {
-        if (isAudioMuted || selectedTtsMode == TtsMode.MUTED || !isTtsInitialized || tts == null || russianText.isBlank()) return
-
-        val earphoneConnected = isEarphoneConnected()
-        if (earphoneConnected) privateOutputRequired = true
-        if (requiresHeadphones() && !earphoneConnected) return
-        val speechText = if (selectedTtsMode == TtsMode.GIST_ONLY) {
-            SmartTtsController.extractGist(russianText)
-        } else {
-            russianText
-        }
-
-        val cleanSpeech = sanitizeTtsSpeech(speechText)
-        if (cleanSpeech.isBlank()) return
-
-        isTtsSpeaking = true
-
-        // Устранение ослепления микрофона (R01, G01):
-        // Если звук идет в наушники (earphoneConnected), НЕ вызываем pauseRecognition()!
-        // SpeechRecognizer продолжает непрерывно слушать речь собеседника во время озвучки.
-        if (!earphoneConnected) {
-            pauseRecognition()
-        } else {
-            logEvent("TTS_SPEAK_CONTINUOUS_MIC", "Наушники подключены: микрофон НЕ глушится")
-        }
-
-        val utteranceId = "pockethud_tts_${System.currentTimeMillis()}"
-        val params = Bundle().apply {
-            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
-        }
-        val result = tts?.speak(cleanSpeech, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-        logEvent("TTS_SPEAK", "utteranceId=$utteranceId, res=$result, earphone=$earphoneConnected, mode=$selectedTtsMode, text=\"$cleanSpeech\"")
-        if (result != TextToSpeech.SUCCESS) {
-            Log.w(tag, "tts.speak вернул код ошибки: $result, сброс состояния")
-            isTtsSpeaking = false
-            mainHandler.removeCallbacks(ttsWatchdogRunnable)
-            if (!earphoneConnected) {
-                resumeRecognition()
-            } else if (!isAsrListening && !isAsrStarting) {
-                startListeningSafe()
-            }
-        }
-    }
-
-    private fun sanitizeTtsSpeech(raw: String): String {
-        return raw.replace(Regex("[«»\"'*\\[\\]{}()]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-    }
-
-    private fun initSpeechRecognizer() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            val err = "🔴 Ошибка: SpeechRecognizer недоступен на данном устройстве"
-            logEvent("SPEECH_RECOGNIZER_UNAVAILABLE")
-            notifyStatusChanged(err)
-            return
-        }
-
-        try {
-            speechRecognizer?.destroy()
-        } catch (e: Exception) {}
-
-        recognizerIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "it-IT")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "it-IT")
-            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, "it-IT")
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
-        }
-
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    isAsrStarting = false
-                    isAsrListening = true
-                    consecutiveSpeechErrors = 0
-                    notifyStatusChanged("⚡ Слушаю итальянскую речь (Каскадный ASR)...")
-                }
-
-                override fun onBeginningOfSpeech() {
-                    isAsrListening = true
-                    logEvent("ASR_SPEECH_START")
-                }
-
-                override fun onRmsChanged(rmsdB: Float) {
-                    val amp = ((rmsdB + 2f) * 8.33f).toInt().coerceIn(0, 100)
-                    micPeakAmplitude = amp
-                    onTelemetryUpdated?.invoke(amp, chunksSent, serverTextChunksReceived)
-                }
-
-                override fun onBufferReceived(buffer: ByteArray?) {}
-
-                override fun onEndOfSpeech() {
-                    isAsrListening = false
-                    logEvent("ASR_SPEECH_END")
-                }
-
-                override fun onError(error: Int) {
-                    isAsrStarting = false
-                    isAsrListening = false
-                    lastSpeechRecognitionError = error
-                    val errName = when (error) {
-                        SpeechRecognizer.ERROR_AUDIO -> "ERROR_AUDIO"
-                        SpeechRecognizer.ERROR_CLIENT -> "ERROR_CLIENT"
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "ERROR_INSUFFICIENT_PERMISSIONS"
-                        SpeechRecognizer.ERROR_NETWORK -> "ERROR_NETWORK"
-                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ERROR_NETWORK_TIMEOUT"
-                        SpeechRecognizer.ERROR_NO_MATCH -> "ERROR_NO_MATCH"
-                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ERROR_RECOGNIZER_BUSY"
-                        SpeechRecognizer.ERROR_SERVER -> "ERROR_SERVER"
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ERROR_SPEECH_TIMEOUT"
-                        else -> "ERROR_$error"
-                    }
-                    if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                        consecutiveSpeechErrors++
-                    } else {
-                        consecutiveSpeechErrors = 0
-                    }
-                    logEvent("ASR_ERROR", "code=$error, name=$errName, repeats=$consecutiveSpeechErrors")
-
-                    // Flush any pending phrase so words are not lost on error
-                    flushPendingPhrase()
-
-                    if (isRunning && selectedEngine == TranslationEngine.CASCADED_REST && !isTtsSpeaking) {
-                        val delayMs = when {
-                            consecutiveSpeechErrors > 5 -> 1000L
-                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT -> 300L
-                            else -> 50L
-                        }
-                        mainHandler.postDelayed({
-                            startListeningSafe()
-                        }, delayMs)
-                    }
-                }
-
-                override fun onResults(results: Bundle?) {
-                    isAsrStarting = false
-                    isAsrListening = false
-                    consecutiveSpeechErrors = 0
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val rawText = matches?.firstOrNull()?.trim()
-                    if (!rawText.isNullOrBlank()) {
-                        logEvent("ASR_FINAL_SPEECH", "\"$rawText\"")
-                        handleSpeechResultWithDebounce(rawText)
-                    }
-                    if (isRunning && selectedEngine == TranslationEngine.CASCADED_REST && !isTtsSpeaking) {
-                        mainHandler.postDelayed({
-                            startListeningSafe()
-                        }, 50L)
-                    }
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val partialText = matches?.firstOrNull()?.trim()
-                    if (!partialText.isNullOrBlank()) {
-                        val displayPartial = if (pendingPhraseBuilder.isNotEmpty()) {
-                            "${pendingPhraseBuilder.toString().trim()} $partialText"
-                        } else {
-                            partialText
-                        }
-                        updateInterimSpeech(displayPartial)
-                    }
-                }
-
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-        }
-    }
-
-    private fun handleSpeechResultWithDebounce(newChunk: String) {
-        val now = System.currentTimeMillis()
-        val isFirst = pendingPhraseBuilder.isEmpty()
-        val timeSinceLast = now - lastSpeechArrivalTime
-        lastSpeechArrivalTime = now
-
-        // If pause since last speech is large (> 2500 ms), flush previous phrase first
-        if (!isFirst && timeSinceLast > 2500L) {
-            flushPendingPhrase()
-        }
-
-        if (pendingPhraseBuilder.isEmpty()) {
-            pendingPhraseBuilder.append(newChunk)
-            val turnId = commitFinalizedSpeech(newChunk)
-            pendingPhraseTurnId = turnId
-        } else {
-            pendingPhraseBuilder.append(" ").append(newChunk)
-            val mergedText = pendingPhraseBuilder.toString()
-            pendingPhraseTurnId?.let { tid ->
-                updateCommittedSpeech(tid, mergedText)
-            }
-        }
-
-        // Cancel previous pending flush
-        pendingDebounceRunnable?.let { speechDebounceHandler.removeCallbacks(it) }
-
-        val currentMerged = pendingPhraseBuilder.toString().trim()
-        val endsWithSentenceStop = currentMerged.endsWith(".") ||
-                                   currentMerged.endsWith("?") ||
-                                   currentMerged.endsWith("!") ||
-                                   currentMerged.endsWith("...")
-        val wordCount = currentMerged.split(Regex("\\s+")).size
-
-        // If strong punctuation or complete phrase (>= 10 words), flush immediately
-        if (endsWithSentenceStop || wordCount >= 10) {
-            flushPendingPhrase()
-        } else {
-            // Otherwise wait 1200 ms for continuing clauses before translating
-            val runnable = Runnable {
-                flushPendingPhrase()
-            }
-            pendingDebounceRunnable = runnable
-            speechDebounceHandler.postDelayed(runnable, 1200L)
-        }
-    }
-
-    private fun flushPendingPhrase() {
-        pendingDebounceRunnable?.let { speechDebounceHandler.removeCallbacks(it) }
-        pendingDebounceRunnable = null
-        val fullPhrase = pendingPhraseBuilder.toString().trim()
-        val turnId = pendingPhraseTurnId
-        pendingPhraseBuilder.clear()
-        pendingPhraseTurnId = null
-
-        if (fullPhrase.isNotBlank() && turnId != null) {
-            logEvent("ASR_PHRASE_FLUSHED", "turnId=$turnId, phrase=\"$fullPhrase\"")
-
-            // Track 1 (Edge ML Kit On-Device <80ms): мгновенный шепот сути в ухо и драфт на экран
-            LocalTranslateManager.translate(
-                fullPhrase,
-                onResult = { draft ->
-                    mainHandler.post {
-                        deliverEdgeDraftTranslation(draft, turnId)
-                    }
-                },
-                onError = { err ->
-                    Log.w(tag, "Локальный ML Kit перевод не удался: ${err.message}")
-                }
-            )
-
-            // Track 2 (Cloud Gemini REST ~450ms): контекстная полировка текста
-            requestRestTranslation(fullPhrase, turnId)
-        }
-    }
-
-    private fun updateCommittedSpeech(turnId: Long, updatedItalianText: String) {
-        lastRecognizedInput = updatedItalianText
-        onInputTextReceived?.invoke(updatedItalianText)
-        synchronized(sessionDialogueTurns) {
-            val turn = sessionDialogueTurns.find { it.id == turnId }
-            if (turn != null) {
-                turn.italianText = updatedItalianText
-                turn.lastActivityTime = System.currentTimeMillis()
-                val idx = sessionDialogueTurns.indexOf(turn)
-                if (idx != -1) {
-                    onDialogueTurnUpdated?.invoke(idx, turn.copy(), false)
-                }
-            }
-            try {
-                DialogueHistoryManager.saveCurrentSessionCache(this@PocketService, sessionDialogueTurns)
-            } catch (e: Exception) {}
-        }
-        scheduleNotificationUpdate(
-            "🗣️ $updatedItalianText",
-            if (lastPostedSubtitleHistory.isNotBlank()) lastPostedSubtitleHistory else updatedItalianText
-        )
-    }
-
-    private fun startListeningSafe() {
-        if (!isRunning || selectedEngine != TranslationEngine.CASCADED_REST || isTtsSpeaking || isRecognitionPaused) {
-            return
-        }
-        mainHandler.post {
-            if (!isRunning || selectedEngine != TranslationEngine.CASCADED_REST || isTtsSpeaking || isRecognitionPaused) {
-                return@post
-            }
-            if (isAsrStarting || isAsrListening) {
-                return@post
-            }
-            isAsrStarting = true
-            try {
-                if (speechRecognizer == null) {
-                    initSpeechRecognizer()
-                }
-                val intent = recognizerIntent ?: Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "it-IT")
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
-                }
-                speechRecognizer?.startListening(intent)
-                logEvent("ASR_LISTENING_START", "lang=it-IT")
-            } catch (e: Exception) {
-                isAsrStarting = false
-                isAsrListening = false
-                Log.w(tag, "Ошибка startListening: ${e.message}")
-                logEvent("ASR_START_EXCEPTION", "${e.message}")
-                mainHandler.postDelayed({
-                    if (isRunning && selectedEngine == TranslationEngine.CASCADED_REST && !isTtsSpeaking) {
-                        try {
-                            speechRecognizer?.cancel()
-                        } catch (ex: Exception) {}
-                        startListeningSafe()
-                    }
-                }, 400L)
-            }
-        }
-    }
-
-    private fun pauseRecognition() {
-        isRecognitionPaused = true
-        mainHandler.post {
-            isAsrStarting = false
-            isAsrListening = false
-            try {
-                speechRecognizer?.stopListening()
-                logEvent("ASR_PAUSED")
-            } catch (e: Exception) {
-                Log.w(tag, "Ошибка pauseRecognition: ${e.message}")
-            }
-        }
-    }
-
-    private fun resumeRecognition() {
-        isRecognitionPaused = false
-        logEvent("ASR_RESUMED")
-        if (isRunning && selectedEngine == TranslationEngine.CASCADED_REST && !isTtsSpeaking) {
-            startListeningSafe()
-        }
-    }
-
-    private fun restartSpeechRecognizer() {
-        mainHandler.post {
-            isAsrStarting = false
-            isAsrListening = false
-            try {
-                speechRecognizer?.cancel()
-                speechRecognizer?.destroy()
-                speechRecognizer = null
-            } catch (e: Exception) {}
-            if (isRunning && selectedEngine == TranslationEngine.CASCADED_REST && !isTtsSpeaking) {
-                initSpeechRecognizer()
-                startListeningSafe()
-            }
-        }
-    }
-
-    private fun updateInterimSpeech(interim: String) {
-        onInputTextReceived?.invoke(interim)
-        synchronized(sessionDialogueTurns) {
-            val now = System.currentTimeMillis()
-            val curTurn = activeDialogueTurn
-            if (curTurn != null && !curTurn.isFinalized) {
-                curTurn.italianText = interim
-                curTurn.lastActivityTime = now
-                val idx = sessionDialogueTurns.indexOf(curTurn)
-                if (idx != -1) {
-                    onDialogueTurnUpdated?.invoke(idx, curTurn.copy(), false)
-                }
-            } else {
-                val newTurn = DialogueTurn(
-                    italianText = interim,
-                    russianText = "",
-                    timestamp = now,
-                    lastActivityTime = now,
-                    isFinalized = false
-                )
-                sessionDialogueTurns.add(newTurn)
-                if (sessionDialogueTurns.size > 200) {
-                    sessionDialogueTurns.removeAt(0)
-                }
-                activeDialogueTurn = newTurn
-                val idx = sessionDialogueTurns.size - 1
-                onDialogueTurnUpdated?.invoke(idx, newTurn.copy(), true)
-            }
-            try {
-                DialogueHistoryManager.saveCurrentSessionCache(this@PocketService, sessionDialogueTurns)
-            } catch (e: Exception) {
-            }
-        }
-        scheduleNotificationUpdate(
-            "🗣️ $interim",
-            if (lastPostedSubtitleHistory.isNotBlank()) lastPostedSubtitleHistory else interim
-        )
-    }
-
-    private fun commitFinalizedSpeech(finalText: String): Long {
-        lastRecognizedInput = finalText
-        appendToSessionBuilder(sessionItalianBuilder, finalText)
-        onInputTextReceived?.invoke(finalText)
-
-        synchronized(sessionDialogueTurns) {
-            val now = System.currentTimeMillis()
-            val curTurn = activeDialogueTurn
-            val targetTurn = if (curTurn != null && !curTurn.isFinalized) {
-                curTurn.italianText = finalText
-                curTurn.lastActivityTime = now
-                val idx = sessionDialogueTurns.indexOf(curTurn)
-                if (idx != -1) {
-                    onDialogueTurnUpdated?.invoke(idx, curTurn.copy(), false)
-                }
-                curTurn
-            } else {
-                val newTurn = DialogueTurn(
-                    italianText = finalText,
-                    russianText = "",
-                    timestamp = now,
-                    lastActivityTime = now,
-                    isFinalized = false
-                )
-                sessionDialogueTurns.add(newTurn)
-                if (sessionDialogueTurns.size > 200) {
-                    sessionDialogueTurns.removeAt(0)
-                }
-                val idx = sessionDialogueTurns.size - 1
-                onDialogueTurnUpdated?.invoke(idx, newTurn.copy(), true)
-                newTurn
-            }
-            activeDialogueTurn = null
-            try {
-                DialogueHistoryManager.saveCurrentSessionCache(this@PocketService, sessionDialogueTurns)
-            } catch (e: Exception) {}
-            return targetTurn.id
-        }
-    }
-
-    private fun requestRestTranslation(italianText: String, turnId: Long) {
-        if (activeApiKey.isBlank()) {
-            logEvent("REST_TRANSLATE_NO_KEY")
-            return
-        }
-
-        logEvent("REST_TRANSLATE_REQUEST", "model=$activeRestModel, turnId=$turnId, text=\"$italianText\"")
-
-        // Build candidate list prioritizing the currently active/selected model
-        val candidateModels = ArrayList<String>().apply {
-            add(activeRestModel)
-            for (m in REST_FLASH_MODELS) {
-                if (m != activeRestModel) {
-                    add(m)
-                }
-            }
-        }
-
-        fun executeTranslationCall(modelIndex: Int, retryCount: Int = 0) {
-            if (modelIndex >= candidateModels.size) {
-                logEvent("REST_TRANSLATE_ALL_MODELS_FAILED", "turnId=$turnId, text=\"$italianText\"")
-                mainHandler.post {
-                    synchronized(sessionDialogueTurns) {
-                        val turn = sessionDialogueTurns.find { it.id == turnId }
-                        if (turn != null && !turn.isFinalized) {
-                            turn.isFinalized = true
-                            val idx = sessionDialogueTurns.indexOf(turn)
-                            if (idx != -1) {
-                                onDialogueTurnUpdated?.invoke(idx, turn.copy(), false)
-                            }
-                        }
-                    }
-                }
-                return
-            }
-
-            val candidateModel = candidateModels[modelIndex]
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/$candidateModel:generateContent?key=$activeApiKey"
-
-            // Build sliding context window from previous finalized turns (excluding current turn)
-            val contextTurns = synchronized(sessionDialogueTurns) {
-                sessionDialogueTurns.filter { it.isFinalized && it.italianText.isNotBlank() && it.id != turnId }
-                    .takeLast(2)
-            }
-
-            val rules = "Translate Italian speech to natural Russian.\n" +
-                "Rules:\n" +
-                "1. Return ONLY the Russian translation. No quotes, no preamble, no explanations.\n" +
-                "2. Keep everyday spoken conversational tone (Rome context).\n" +
-                "3. Format prices and numbers naturally (e.g. 'due e cinquanta' -> 'два пятьдесят (2.50€)').\n" +
-                "4. Understand Roman conversational markers ('allora', 'prego', 'senta', 'dica')."
-
-            val promptText = if (contextTurns.isNotEmpty()) {
-                val contextStr = contextTurns.joinToString("\n") { turn ->
-                    val cleanRu = turn.russianText.replace(Regex("^\\[(⚡|✨)\\]\\s*"), "")
-                    "IT: ${turn.italianText} -> RU: $cleanRu"
-                }
-                "$rules\n\nRecent dialogue context:\n$contextStr\n\nTranslate:\n$italianText"
-            } else {
-                "$rules\n\nTranslate:\n$italianText"
-            }
-
-            val jsonPayload = JSONObject().apply {
-                put("contents", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("parts", JSONArray().apply {
-                            put(JSONObject().apply {
-                                put("text", promptText)
-                            })
-                        })
-                    })
-                })
-                put("generationConfig", JSONObject().apply {
-                    put("temperature", 0.3)
-                    put("maxOutputTokens", 256)
-                    if (candidateModel == "gemini-3.8-flash" || candidateModel.startsWith("gemini-3") || candidateModel.contains("thinking")) {
-                        put("thinkingConfig", JSONObject().apply {
-                            put("thinkingLevel", "low")
-                            put("includeThoughts", false)
-                        })
-                    }
-                })
-            }
-
-            val mediaType = "application/json; charset=utf-8".toMediaType()
-            val body = jsonPayload.toString().toRequestBody(mediaType)
-            val req = Request.Builder().url(url).post(body).build()
-
-            restHttpClient.newCall(req).enqueue(object : okhttp3.Callback {
-                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
-                    Log.e(tag, "REST translation network error with model $candidateModel: ${e.message}")
-                    logEvent("REST_TRANSLATE_FAIL", "model=$candidateModel, err=${e.message}")
-                    val isTimeout = e is java.net.SocketTimeoutException || e.message?.contains("timeout", ignoreCase = true) == true
-                    if (isTimeout && retryCount < 1) {
-                        Log.w(tag, "Timeout with model $candidateModel, retrying in 600ms (retry ${retryCount + 1}/1)...")
-                        logEvent("REST_TRANSLATE_RETRY", "model=$candidateModel, reason=timeout")
-                        mainHandler.postDelayed({
-                            executeTranslationCall(modelIndex, retryCount + 1)
-                        }, 600L)
-                    } else {
-                        executeTranslationCall(modelIndex + 1, 0)
-                    }
-                }
-
-                override fun onResponse(call: okhttp3.Call, response: Response) {
-                    response.use { resp ->
-                        val respCode = resp.code
-                        val respString = resp.body?.string() ?: ""
-
-                        if (respCode == 200) {
-                            var parsedTranslation = ""
-                            try {
-                                val root = JSONObject(respString)
-                                val candidates = root.optJSONArray("candidates")
-                                if (candidates != null && candidates.length() > 0) {
-                                    val cand = candidates.getJSONObject(0)
-                                    val content = cand.optJSONObject("content")
-                                    val parts = content?.optJSONArray("parts")
-                                    if (parts != null && parts.length() > 0) {
-                                        val sb = StringBuilder()
-                                        for (i in 0 until parts.length()) {
-                                            val partObj = parts.optJSONObject(i) ?: continue
-                                            if (partObj.optBoolean("thought", false)) {
-                                                continue
-                                            }
-                                            val partText = partObj.optString("text", "")
-                                            if (partText.isNotEmpty()) {
-                                                if (sb.isNotEmpty()) sb.append(" ")
-                                                sb.append(partText)
-                                            }
-                                        }
-                                        var rawText = sb.toString().trim()
-                                        if (rawText.isBlank()) {
-                                            rawText = parts.getJSONObject(parts.length() - 1).optString("text", "").trim()
-                                        }
-                                        parsedTranslation = sanitizeRestTranslation(rawText)
-                                    }
-                                }
-                            } catch (e: Exception) {
-                                Log.e(tag, "Ошибка парсинга ответа REST перевода: ${e.message}")
-                            }
-
-                            if (parsedTranslation.isNotBlank()) {
-                                if (activeRestModel != candidateModel) {
-                                    activeRestModel = candidateModel
-                                    mainHandler.post {
-                                        onRestModelChanged?.invoke(candidateModel)
-                                    }
-                                }
-                                mainHandler.post {
-                                    deliverRestTranslation(parsedTranslation, turnId)
-                                }
-                                return
-                            } else {
-                                logEvent("REST_TRANSLATE_EMPTY_RESPONSE", "model=$candidateModel")
-                                executeTranslationCall(modelIndex + 1, 0)
-                                return
-                            }
-                        } else if (respCode == 503 && retryCount < 1) {
-                            Log.w(tag, "Модель $candidateModel вернула HTTP 503, повтор через 600 мс (retry ${retryCount + 1}/1)...")
-                            logEvent("REST_TRANSLATE_RETRY", "model=$candidateModel, reason=http_503")
-                            mainHandler.postDelayed({
-                                executeTranslationCall(modelIndex, retryCount + 1)
-                            }, 600L)
-                            return
-                        } else if (respCode == 404 || respCode == 400) {
-                            Log.w(tag, "Модель $candidateModel вернула HTTP $respCode, fallback на следующую модель...")
-                            logEvent("REST_MODEL_NOT_FOUND", "model=$candidateModel, http=$respCode")
-                            executeTranslationCall(modelIndex + 1, 0)
-                            return
-                        } else {
-                            Log.w(tag, "REST translation HTTP error: $respCode")
-                            logEvent("REST_TRANSLATE_HTTP_ERROR", "model=$candidateModel, code=$respCode")
-                            executeTranslationCall(modelIndex + 1, 0)
-                            return
-                        }
-                    }
-                }
-            })
-        }
-
-        executeTranslationCall(0, 0)
-    }
-
-    private fun deliverEdgeDraftTranslation(russianDraft: String, turnId: Long) {
-        if (russianDraft.isBlank()) return
-        Log.d(tag, "Доставлен Edge ML Kit перевод: $russianDraft (turnId=$turnId)")
-        val draftWithBadge = "[⚡] $russianDraft"
-
-        synchronized(sessionDialogueTurns) {
-            val targetTurn = sessionDialogueTurns.find { it.id == turnId }
-            if (targetTurn != null) {
-                if (!targetTurn.isFinalized) {
-                    targetTurn.russianText = draftWithBadge
-                    targetTurn.lastActivityTime = System.currentTimeMillis()
-                    val idx = sessionDialogueTurns.indexOf(targetTurn)
-                    if (idx != -1) {
-                        onDialogueTurnUpdated?.invoke(idx, targetTurn.copy(), false)
-                    }
-                }
-            } else {
-                val newTurn = DialogueTurn(
-                    id = turnId,
-                    italianText = lastRecognizedInput,
-                    russianText = draftWithBadge,
-                    timestamp = System.currentTimeMillis(),
-                    lastActivityTime = System.currentTimeMillis(),
-                    isFinalized = false
-                )
-                sessionDialogueTurns.add(newTurn)
-                if (sessionDialogueTurns.size > 200) {
-                    sessionDialogueTurns.removeAt(0)
-                }
-                val idx = sessionDialogueTurns.size - 1
-                onDialogueTurnUpdated?.invoke(idx, newTurn.copy(), true)
-            }
-            try {
-                DialogueHistoryManager.saveCurrentSessionCache(this@PocketService, sessionDialogueTurns)
-            } catch (e: Exception) {}
-            Unit
-        }
-
-        notifyTextReceived(draftWithBadge)
-        scheduleNotificationUpdate(draftWithBadge, recentTranslations.toString().trim())
-
-        spokenTurnIds.add(turnId)
-        if (!isAudioMuted && isTtsInitialized && russianDraft.isNotBlank()) {
-            speakTts(russianDraft)
-        }
-    }
-
-    private fun deliverRestTranslation(russianTranslation: String, turnId: Long) {
-        Log.d(tag, "Доставлен REST перевод: $russianTranslation (turnId=$turnId)")
-        serverTextChunksReceived++
-        lastServerText = russianTranslation
-
-        val formattedTranslation = "[✨] $russianTranslation"
-        val origItalian: String
-        synchronized(sessionDialogueTurns) {
-            var targetTurn = sessionDialogueTurns.find { it.id == turnId }
-            if (targetTurn == null) {
-                targetTurn = sessionDialogueTurns.findLast { it.russianText.isBlank() || it.russianText.startsWith("[⚡]") }
-            }
-
-            if (targetTurn != null) {
-                targetTurn.russianText = formattedTranslation
-                targetTurn.isFinalized = true
-                targetTurn.lastActivityTime = System.currentTimeMillis()
-                origItalian = targetTurn.italianText.ifBlank { lastRecognizedInput }
-                val idx = sessionDialogueTurns.indexOf(targetTurn)
-                if (idx != -1) {
-                    onDialogueTurnUpdated?.invoke(idx, targetTurn.copy(), false)
-                }
-            } else {
-                origItalian = lastRecognizedInput
-                val newTurn = DialogueTurn(
-                    id = turnId,
-                    italianText = origItalian,
-                    russianText = formattedTranslation,
-                    timestamp = System.currentTimeMillis(),
-                    lastActivityTime = System.currentTimeMillis(),
-                    isFinalized = true
-                )
-                sessionDialogueTurns.add(newTurn)
-                if (sessionDialogueTurns.size > 200) {
-                    sessionDialogueTurns.removeAt(0)
-                }
-                val idx = sessionDialogueTurns.size - 1
-                onDialogueTurnUpdated?.invoke(idx, newTurn.copy(), true)
-            }
-            if (activeDialogueTurn?.id == turnId) {
-                activeDialogueTurn = null
-            }
-            try {
-                DialogueHistoryManager.saveCurrentSessionCache(this@PocketService, sessionDialogueTurns)
-            } catch (e: Exception) {}
-        }
-
-        logEvent("TRANSLATION:", "ORIG=\"$origItalian\" -> RU=\"$russianTranslation\"")
-        recentTranslations.append(russianTranslation).append(" ")
-        if (recentTranslations.length > 800) {
-            val cutIndex = recentTranslations.indexOf(". ", recentTranslations.length - 450)
-            if (cutIndex != -1) {
-                recentTranslations.delete(0, cutIndex + 2)
-            } else {
-                recentTranslations.delete(0, recentTranslations.length - 450)
-            }
-        }
-        appendToSessionBuilder(sessionRussianBuilder, russianTranslation)
-        notifyTextReceived(formattedTranslation)
-
-        scheduleNotificationUpdate(formattedTranslation, recentTranslations.toString().trim())
-
-        val alreadySpokenInGist = spokenTurnIds.contains(turnId) && selectedTtsMode == TtsMode.GIST_ONLY
-        if (!isAudioMuted && isTtsInitialized && russianTranslation.isNotBlank() && !alreadySpokenInGist) {
-            speakTts(russianTranslation)
-        }
-    }
-
-    fun sanitizeRestTranslation(raw: String): String {
-        var text = raw.trim()
-        text = text.replace(Regex("<thought>[\\s\\S]*?</thought>", RegexOption.IGNORE_CASE), "").trim()
-        text = text.removeSurrounding("\"").removeSurrounding("«", "»").trim()
-        if (text.startsWith("Перевод:", ignoreCase = true)) {
-            text = text.substring("Перевод:".length).trim()
-        }
-        if (text.startsWith("**Перевод:**", ignoreCase = true)) {
-            text = text.substring("**Перевод:**".length).trim()
-        }
-        return text.trim()
-    }
-
     override fun onDestroy() {
         val wasRunning = isRunning
         isRunning = false
@@ -4677,21 +3611,6 @@ class PocketService : Service() {
                 "silent_pcm=${audioPlaybackSilentChunks.get()}, last_pcm_peak=$audioPlaybackLastPcmPeak, " +
                 "speaker_fallback=$forceSpeakerOutput)"
         )
-
-        mainHandler.removeCallbacks(ttsWatchdogRunnable)
-        try {
-            speechRecognizer?.stopListening()
-            speechRecognizer?.destroy()
-            speechRecognizer = null
-        } catch (e: Exception) {}
-        try {
-            tts?.stop()
-            tts?.shutdown()
-            tts = null
-        } catch (e: Exception) {}
-        isTtsInitialized = false
-        isTtsSpeaking = false
-        isRecognitionPaused = false
 
         // Сохраняем полный финальный снимок диагностики перед обнулением instance
         lastDiagnosticSnapshot = buildDiagnosticSnapshot()
@@ -4754,9 +3673,6 @@ class PocketService : Service() {
             stopForeground(true)
         }
 
-        try {
-            LocalTranslateManager.close()
-        } catch (e: Exception) {}
         notifyStatusChanged("⚪ Суфлёр остановлен.")
         currentInstance = null
         super.onDestroy()

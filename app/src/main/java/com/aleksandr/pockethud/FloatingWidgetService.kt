@@ -177,10 +177,10 @@ class FloatingWidgetService : Service() {
             y = dp(140)
         }
 
-        // Корневой плавающий контейнер
+        // Корневой плавающий контейнер (единая палитра PocketHUD)
         overlayView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = createRoundedBg(0xF0131722.toInt(), 0xFF2D3748.toInt(), 1, 16f)
+            background = createRoundedBg(HudPalette.Paper, HudPalette.Border, 1, 16f)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             elevation = dpF(10f)
         }
@@ -206,9 +206,11 @@ class FloatingWidgetService : Service() {
         headerRow.addView(statusDot)
 
         statusText = TextView(this).apply {
-            text = if (PocketService.isServiceActive) "🟢 Слушаю..." else "⚪ PocketHUD"
+            text = if (PocketService.isServiceActive) "Слушаю..." else "PocketHUD"
             textSize = 12f
-            setTextColor(0xFFFFFFFF.toInt())
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextColor(HudPalette.Forest)
             setTypeface(null, Typeface.BOLD)
             val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             layoutParams = lp
@@ -229,13 +231,15 @@ class FloatingWidgetService : Service() {
         headerRow.addView(closeOverlayBtn)
         overlayView.addView(headerRow)
 
-        // 2. Превью перевода (последняя реплика / перевод речи)
+        // 2. Превью перевода (фиксированная высота 3 строки — без дёрганий)
         previewText = TextView(this).apply {
-            text = "Ожидание итальянской речи..."
+            text = "Ожидание речи..."
             textSize = 12.5f
-            setTextColor(0xFFE2E8F0.toInt())
+            setTextColor(HudPalette.Ink)
+            minLines = 3
             maxLines = 3
-            background = createRoundedBg(0xFF1E293B.toInt(), radiusDp = 8f)
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            background = createRoundedBg(HudPalette.Mint, HudPalette.Border, 1, 10f)
             setPadding(dp(8), dp(6), dp(8), dp(6))
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -252,13 +256,13 @@ class FloatingWidgetService : Service() {
         }
 
         toggleMicBtn = Button(this).apply {
-            text = if (PocketService.isServiceActive) "⏹️ СТОП" else "🎙️ СТАРТ"
-            textSize = 11f
-            setTextColor(0xFFFFFFFF.toInt())
+            text = if (PocketService.isServiceActive) "Стоп" else "Старт"
+            textSize = 11.5f
+            setTextColor(HudPalette.OnDark)
             setTypeface(null, Typeface.BOLD)
             background = createRoundedBg(
-                if (PocketService.isServiceActive) 0xFFDC2626.toInt() else 0xFF10B981.toInt(),
-                radiusDp = 8f
+                if (PocketService.isServiceActive) HudPalette.StopRed else HudPalette.Forest,
+                radiusDp = 10f
             )
             val lp = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
                 setMargins(0, 0, dp(6), 0)
@@ -271,11 +275,11 @@ class FloatingWidgetService : Service() {
         actionsRow.addView(toggleMicBtn)
 
         openAppBtn = Button(this).apply {
-            text = "📱 HUD"
-            textSize = 11f
-            setTextColor(0xFFFFFFFF.toInt())
+            text = "HUD"
+            textSize = 11.5f
+            setTextColor(HudPalette.Forest)
             setTypeface(null, Typeface.BOLD)
-            background = createRoundedBg(0xFF2563EB.toInt(), radiusDp = 8f)
+            background = createRoundedBg(HudPalette.SoftGreenBtn, HudPalette.Border, 1, 10f)
             val lp = LinearLayout.LayoutParams(dp(70), dp(34))
             layoutParams = lp
             setOnClickListener {
@@ -359,9 +363,7 @@ class FloatingWidgetService : Service() {
                 putExtra(PocketService.EXTRA_API_KEY, key)
                 putExtra(PocketService.EXTRA_IS_MUTED, PocketService.isAudioMuted)
                 putExtra(PocketService.EXTRA_MIC_SOURCE, PocketService.selectedMicSource.name)
-                putExtra(PocketService.EXTRA_TRANSLATION_ENGINE, PocketService.selectedEngine.name)
-                putExtra(PocketService.EXTRA_REST_MODEL, PocketService.selectedRestModel)
-                putExtra(PocketService.EXTRA_TTS_MODE, PocketService.selectedTtsMode.name)
+                putExtra(PocketService.EXTRA_TRANSLATION_ENGINE, TranslationEngine.LIVE_WEBSOCKET.name)
             }
             try {
                 ContextCompat.startForegroundService(this, intent)
@@ -396,32 +398,26 @@ class FloatingWidgetService : Service() {
         override fun onTextReceived(text: String) {
             mainHandler.post {
                 previewText.text = text
-                previewText.setTextColor(0xFF81C995.toInt())
+                previewText.setTextColor(HudPalette.Ink)
             }
         }
     }
 
-    private fun setupListeners() {
-        // Подключаемся к реестру слушателей PocketService без взаимного затирания
-        PocketService.addListener(serviceListener)
-
-        val oldTurnCb = PocketService.onDialogueTurnUpdated
-        PocketService.onDialogueTurnUpdated = { idx, turn, isNew ->
-            oldTurnCb?.invoke(idx, turn, isNew)
-            mainHandler.post {
-                val preview = when {
-                    turn.russianText.isNotBlank() -> turn.russianText
-                    turn.italianText.isNotBlank() -> "🇮🇹 ${turn.italianText}"
-                    else -> "⏳ Обработка речи..."
-                }
-                previewText.text = preview
-                if (turn.russianText.isNotBlank()) {
-                    previewText.setTextColor(0xFF81C995.toInt())
-                } else {
-                    previewText.setTextColor(0xFF93C5FD.toInt())
-                }
+    private val dialogueListener: (Int, DialogueTurn, Boolean) -> Unit = { _, turn, _ ->
+        mainHandler.post {
+            val preview = when {
+                turn.russianText.isNotBlank() -> turn.russianText
+                turn.italianText.isNotBlank() -> turn.italianText
+                else -> "Обработка речи..."
             }
+            previewText.text = preview
+            previewText.setTextColor(if (turn.russianText.isNotBlank()) HudPalette.Ink else HudPalette.OrigInk)
         }
+    }
+
+    private fun setupListeners() {
+        PocketService.addListener(serviceListener)
+        PocketService.addDialogueListener(dialogueListener)
     }
 
     fun updateStateInternal(isRecording: Boolean, lastTranslationPreview: String) {
@@ -436,18 +432,19 @@ class FloatingWidgetService : Service() {
     private fun updateUiState(isActive: Boolean, status: String) {
         statusText.text = status
         if (isActive) {
-            statusDot.background = createRoundedBg(0xFF10B981.toInt(), radiusDp = 8f)
-            toggleMicBtn.text = "⏹️ СТОП"
-            toggleMicBtn.background = createRoundedBg(0xFFDC2626.toInt(), radiusDp = 8f)
+            statusDot.background = createRoundedBg(HudPalette.LiveDot, radiusDp = 8f)
+            toggleMicBtn.text = "Стоп"
+            toggleMicBtn.background = createRoundedBg(HudPalette.StopRed, radiusDp = 10f)
         } else {
-            statusDot.background = createRoundedBg(0xFF64748B.toInt(), radiusDp = 8f)
-            toggleMicBtn.text = "🎙️ СТАРТ"
-            toggleMicBtn.background = createRoundedBg(0xFF10B981.toInt(), radiusDp = 8f)
+            statusDot.background = createRoundedBg(HudPalette.Muted, radiusDp = 8f)
+            toggleMicBtn.text = "Старт"
+            toggleMicBtn.background = createRoundedBg(HudPalette.Forest, radiusDp = 10f)
         }
     }
 
     override fun onDestroy() {
         PocketService.removeListener(serviceListener)
+        PocketService.removeDialogueListener(dialogueListener)
         isOverlayActive = false
         currentInstance = null
         if (::overlayView.isInitialized) {
